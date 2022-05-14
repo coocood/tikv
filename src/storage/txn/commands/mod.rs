@@ -63,6 +63,7 @@ use crate::storage::{
     },
     Result as StorageResult, Snapshot, Statistics,
 };
+use crate::storage::mvcc::CloudReader;
 
 /// Store Transaction scheduler commands.
 ///
@@ -462,6 +463,29 @@ fn find_mvcc_infos_by_key<S: Snapshot>(
         values.push((ts, v));
     }
     Ok((lock, writes, values))
+}
+
+fn find_mvcc_infos_by_key_with_cloud_reader(
+    reader: &mut CloudReader,
+    key: &Key,
+    mut ts: TimeStamp,
+) -> Result<LockWritesVals> {
+    let mut writes = vec![];
+    let lock = reader.load_lock(key)?;
+    loop {
+        let opt = reader.seek_write(key, ts)?;
+        match opt {
+            Some((commit_ts, write)) => {
+                writes.push((commit_ts, write));
+                if commit_ts.is_zero() {
+                    break;
+                }
+                ts = commit_ts.prev();
+            }
+            None => break,
+        };
+    }
+    Ok((lock, writes, vec![]))
 }
 
 pub trait CommandExt: Display {

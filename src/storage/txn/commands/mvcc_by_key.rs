@@ -12,6 +12,8 @@ use crate::storage::{
     types::MvccInfo,
     Snapshot, Statistics,
 };
+use crate::storage::mvcc::CloudReader;
+use crate::storage::txn::commands::find_mvcc_infos_by_key_with_cloud_reader;
 
 command! {
     /// Retrieve MVCC information for the given key.
@@ -37,6 +39,19 @@ impl CommandExt for MvccByKey {
 
 impl<S: Snapshot> ReadCommand<S> for MvccByKey {
     fn process_read(self, snapshot: S, statistics: &mut Statistics) -> Result<ProcessResult> {
+        if let Some(snap) = snapshot.get_kvengine_snap() {
+            let mut reader = CloudReader::new(snap.clone());
+            let result = find_mvcc_infos_by_key_with_cloud_reader(&mut reader, &self.key, TimeStamp::max());
+            statistics.add(&reader.statistics);
+            let (lock, writes, values) = result?;
+            return Ok(ProcessResult::MvccKey {
+                mvcc: MvccInfo {
+                    lock,
+                    writes,
+                    values,
+                },
+            })
+        }
         let mut reader = MvccReader::new_with_ctx(snapshot, None, &self.ctx);
         let result = find_mvcc_infos_by_key(&mut reader, &self.key, TimeStamp::max());
         statistics.add(&reader.statistics);

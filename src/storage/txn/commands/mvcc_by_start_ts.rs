@@ -12,6 +12,8 @@ use crate::storage::{
     types::MvccInfo,
     ScanMode, Snapshot, Statistics,
 };
+use crate::storage::mvcc::CloudReader;
+use crate::storage::txn::commands::find_mvcc_infos_by_key_with_cloud_reader;
 
 command! {
     /// Retrieve MVCC info for the first committed key which `start_ts == ts`.
@@ -38,6 +40,27 @@ impl CommandExt for MvccByStartTs {
 
 impl<S: Snapshot> ReadCommand<S> for MvccByStartTs {
     fn process_read(self, snapshot: S, statistics: &mut Statistics) -> Result<ProcessResult> {
+        if let Some(snap) = snapshot.get_kvengine_snap() {
+            let mut reader = CloudReader::new(snap.clone());
+            return match reader.seek_ts(self.start_ts)? {
+                Some(key) => {
+                    let result = find_mvcc_infos_by_key_with_cloud_reader(&mut reader, &key, TimeStamp::max());
+                    statistics.add(&reader.statistics);
+                    let (lock, writes, values) = result?;
+                    Ok(ProcessResult::MvccStartTs {
+                        mvcc: Some((
+                            key,
+                            MvccInfo {
+                                lock,
+                                writes,
+                                values,
+                            },
+                        )),
+                    })
+                }
+                None => Ok(ProcessResult::MvccStartTs { mvcc: None }),
+            }
+        }
         let mut reader = MvccReader::new_with_ctx(snapshot, Some(ScanMode::Forward), &self.ctx);
         match reader.seek_ts(self.start_ts)? {
             Some(key) => {

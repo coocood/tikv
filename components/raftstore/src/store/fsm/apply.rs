@@ -1518,7 +1518,6 @@ where
     )> {
         const NONE_STR: &str = "";
         let requests = req.get_requests();
-        let mut ssts = vec![];
         let mut cmds = WriteCmds::with_capacity(requests.len());
         for req in requests {
             let cmd_type = req.get_cmd_type();
@@ -1547,11 +1546,7 @@ where
                     cmds.push(key, NONE_STR.as_ref(), WriteCmdType::Del, cf);
                 }
                 CmdType::IngestSst => {
-                    ssts.push(SSTMetaInfo {
-                        total_bytes: 0,
-                        total_kvs: 0,
-                        meta: req.get_ingest_sst().get_sst().clone(),
-                    });
+                    unreachable!("unexpected ingest sst");
                 }
                 CmdType::Snap | CmdType::Get | CmdType::DeleteRange => {
                     // engine-store will drop table, no need DeleteRange
@@ -1562,63 +1557,13 @@ where
                 }
             }
         }
-
-        return if !ssts.is_empty() {
-            assert_eq!(cmds.len(), 0);
-            #[cfg(feature = "failpoints")]
-            {
-                let mut dont_delete_ingested_sst_fp = || {
-                    fail_point!("dont_delete_ingested_sst", |_| {
-                        ssts.clear();
-                    });
-                };
-                dont_delete_ingested_sst_fp();
-            }
-            match self.handle_ingest_sst_for_engine_store(&ctx, &ssts) {
-                EngineStoreApplyRes::None => {
-                    self.pending_clean_ssts.append(&mut ssts);
-                    info!(
-                        "skip persist for ingest sst";
-                        "region_id" => self.region_id(),
-                        "peer_id" => self.id(),
-                        "term" => ctx.exec_log_term,
-                        "index" => ctx.exec_log_index,
-                        "pending_ssts" => ?self.pending_clean_ssts
-                    );
-
-                    Ok((
-                        RaftCmdResponse::new(),
-                        ApplyResult::None,
-                        EngineStoreApplyRes::None,
-                    ))
-                }
-                EngineStoreApplyRes::NotFound | EngineStoreApplyRes::Persist => {
-                    ssts.append(&mut self.pending_clean_ssts);
-                    info!(
-                        "ingest sst success";
-                        "region_id" => self.region_id(),
-                        "peer_id" => self.id(),
-                        "term" => ctx.exec_log_term,
-                        "index" => ctx.exec_log_index,
-                        "ssts_to_clean" => ?ssts
-                    );
-                    ctx.delete_ssts.append(&mut ssts.clone());
-                    Ok((
-                        RaftCmdResponse::new(),
-                        ApplyResult::Res(ExecResult::IngestSst { ssts }),
-                        EngineStoreApplyRes::Persist,
-                    ))
-                }
-            }
-        } else {
-            let flash_res = {
-                ctx.engine_store_server_helper.handle_write_raft_cmd(
-                    &cmds,
-                    RaftCmdHeader::new(self.region.get_id(), ctx.exec_log_index, ctx.exec_log_term),
-                )
-            };
-            Ok((RaftCmdResponse::new(), ApplyResult::None, flash_res))
+        let flash_res = {
+            ctx.engine_store_server_helper.handle_write_raft_cmd(
+                &cmds,
+                RaftCmdHeader::new(self.region.get_id(), ctx.exec_log_index, ctx.exec_log_term),
+            )
         };
+        Ok((RaftCmdResponse::new(), ApplyResult::None, flash_res))
     }
 }
 

@@ -244,6 +244,8 @@ members = [
   "components/collections",
   "components/coprocessor_plugin_api",
   "components/resource_metering",
+  "components/kvengine",
+  "components/kvenginepb",
 
   "mock-engine-store",
   "tests",

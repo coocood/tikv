@@ -7,6 +7,7 @@ pub mod memory;
 pub mod metrics;
 pub mod msg;
 pub mod transport;
+pub mod rlog;
 #[macro_use]
 pub mod util;
 
@@ -70,3 +71,4 @@ pub use self::worker::{
 pub use self::worker::{CheckLeaderRunner, CheckLeaderTask};
 pub use self::worker::{KeyEntry, LocalReader, RegionTask};
 pub use self::worker::{SplitCheckRunner, SplitCheckTask};
+pub use rlog::*;

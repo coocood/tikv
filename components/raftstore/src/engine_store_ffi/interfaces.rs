@@ -430,8 +430,15 @@ pub mod root {
                     buff: root::DB::BaseBuffView,
                 ),
             >,
+            pub fn_get_lock_by_key: ::std::option::Option<
+                unsafe extern "C" fn(
+                    arg1: *const root::DB::EngineStoreServerWrap,
+                    arg2: u64,
+                    arg3: root::DB::BaseBuffView,
+                ) -> root::DB::BaseBuffView,
+            >,
         }
-        pub const RAFT_STORE_PROXY_VERSION: u64 = 1236987175086361028;
+        pub const RAFT_STORE_PROXY_VERSION: u64 = 12401380198737442722;
         pub const RAFT_STORE_PROXY_MAGIC_NUMBER: u32 = 324508639;
     }
 }

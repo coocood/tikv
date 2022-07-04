@@ -209,5 +209,7 @@ struct EngineStoreServerHelper {
   void (*fn_set_store)(EngineStoreServerWrap *, BaseBuffView);
   void (*fn_set_pb_msg_by_bytes)(MsgPBType type, RawVoidPtr ptr,
                                  BaseBuffView buff);
+  BaseBuffView (*fn_get_lock_by_key)(const EngineStoreServerWrap *, uint64_t,
+                                     BaseBuffView);
 };
 }  // namespace DB

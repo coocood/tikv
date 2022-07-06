@@ -28,8 +28,8 @@ use crate::store::async_io::write::WriteTask;
 use crate::store::fsm::GenSnapTask;
 use crate::store::memory::*;
 use crate::store::peer::PersistSnapshotResult;
-use crate::store::util;
 use crate::store::worker::RaftlogFetchTask;
+use crate::store::{decode_snap_data, util};
 use crate::{bytes_capacity, Error, Result};
 use collections::HashMap;
 use engine_traits::{RaftEngine, RaftLogBatch, RAFT_LOG_MULTI_GET_CNT};
@@ -429,6 +429,7 @@ pub enum HandleReadyResult {
     Snapshot {
         msgs: Vec<eraftpb::Message>,
         snap_region: metapb::Region,
+        change_set: kvenginepb::ChangeSet,
         /// The regions whose range are overlapped with this region
         destroy_regions: Vec<Region>,
         /// The first index before applying the snapshot.
@@ -441,7 +442,25 @@ pub fn recover_from_applying_state<EK: KvEngine, ER: RaftEngine>(
     engines: &Engines<EK, ER>,
     raft_wb: &mut ER::LogBatch,
     region_id: u64,
-) -> Result<()> {
+) -> Result<kvenginepb::ChangeSet> {
+    let change_set = match box_try!(
+        engines
+            .kv
+            .get_value_cf(CF_RAFT, &keys::snapshot_change_set_key(region_id))
+    ) {
+        Some(cs_bin) => {
+            let mut cs = kvenginepb::ChangeSet::default();
+            cs.merge_from_bytes(&cs_bin).unwrap();
+            cs
+        }
+        None => {
+            return Err(box_err!(
+                "[region {}] failed to get snapshto change set from kv engine, \
+                     when recover from applying state",
+                region_id
+            ));
+        }
+    };
     let snapshot_raft_state_key = keys::snapshot_raft_state_key(region_id);
     let snapshot_raft_state: RaftLocalState =
         match box_try!(engines.kv.get_msg_cf(CF_RAFT, &snapshot_raft_state_key)) {
@@ -466,7 +485,7 @@ pub fn recover_from_applying_state<EK: KvEngine, ER: RaftEngine>(
     if last_index(&snapshot_raft_state) > last_index(&raft_state) {
         raft_wb.put_raft_state(region_id, &snapshot_raft_state)?;
     }
-    Ok(())
+    Ok(change_set)
 }
 
 fn init_applied_index_term<EK: KvEngine, ER: RaftEngine>(
@@ -1445,19 +1464,16 @@ where
         snap: &Snapshot,
         task: &mut WriteTask<EK, ER>,
         destroy_regions: &[metapb::Region],
-    ) -> Result<metapb::Region> {
+    ) -> Result<(metapb::Region, kvenginepb::ChangeSet)> {
         info!(
             "begin to apply snapshot";
             "region_id" => self.region.get_id(),
             "peer_id" => self.peer_id,
         );
 
-        let mut snap_data = RaftSnapshotData::default();
-        snap_data.merge_from_bytes(snap.get_data())?;
+        let (region, change_set) = decode_snap_data(snap.get_data())?;
 
         let region_id = self.get_region_id();
-
-        let region = snap_data.take_region();
         if region.get_id() != region_id {
             return Err(box_err!(
                 "mismatch region id {} != {}",
@@ -1495,6 +1511,8 @@ where
             write_peer_state(kv_wb, r, PeerState::Tombstone, None)?;
         }
         write_peer_state(kv_wb, &region, PeerState::Applying, None)?;
+        let cs_bin = change_set.write_to_bytes().unwrap();
+        kv_wb.put_cf(CF_RAFT, &keys::snapshot_change_set_key(region_id), &cs_bin)?;
 
         let last_index = snap.get_metadata().get_index();
 
@@ -1528,7 +1546,7 @@ where
             "state" => ?self.apply_state,
         );
 
-        Ok(region)
+        Ok((region, change_set))
     }
 
     /// Delete all meta belong to the region. Results are stored in `wb`.
@@ -1713,13 +1731,14 @@ where
         self.region().get_id()
     }
 
-    pub fn schedule_applying_snapshot(&mut self) {
+    pub fn schedule_applying_snapshot(&mut self, change_set: kvenginepb::ChangeSet) {
         let status = Arc::new(AtomicUsize::new(JOB_STATUS_PENDING));
         self.set_snap_state(SnapState::Applying(Arc::clone(&status)));
         let task = RegionTask::Apply {
             region_id: self.get_region_id(),
             peer_id: self.peer_id,
             status,
+            change_set,
         };
 
         // Don't schedule the snapshot to region worker.
@@ -1753,12 +1772,13 @@ where
         if !ready.snapshot().is_empty() {
             fail_point!("raft_before_apply_snap");
             let last_first_index = self.first_index();
-            let snap_region =
+            let (snap_region, change_set) =
                 self.apply_snapshot(ready.snapshot(), &mut write_task, &destroy_regions)?;
 
             res = HandleReadyResult::Snapshot {
                 msgs: ready.take_persisted_messages(),
                 snap_region,
+                change_set,
                 destroy_regions,
                 last_first_index,
             };
@@ -1838,7 +1858,7 @@ where
             }
         }
 
-        self.schedule_applying_snapshot();
+        self.schedule_applying_snapshot(res.change_set.clone());
 
         // The `region` is updated after persisting in order to stay consistent with the one
         // in `StoreMeta::regions` (will be updated soon).

@@ -348,8 +348,8 @@ where
         self.peer.pending_merge_state = Some(state);
     }
 
-    pub fn schedule_applying_snapshot(&mut self) {
-        self.peer.mut_store().schedule_applying_snapshot();
+    pub fn schedule_applying_snapshot(&mut self, change_set: kvenginepb::ChangeSet) {
+        self.peer.mut_store().schedule_applying_snapshot(change_set);
     }
 
     pub fn reset_hibernate_state(&mut self, state: GroupState) {

@@ -39,7 +39,7 @@ pub struct CustomRaftLog<'a> {
     pub(crate) data: &'a [u8],
 }
 
-impl CustomRaftLog<'a> {
+impl<'a> CustomRaftLog<'a> {
     pub fn new_from_data(data: &'a [u8]) -> Self {
         Self { data }
     }

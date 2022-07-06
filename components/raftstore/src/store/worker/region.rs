@@ -13,6 +13,7 @@ use engine_traits::{DeleteStrategy, Range, CF_LOCK, CF_RAFT};
 use engine_traits::{KvEngine, Mutable, WriteBatch};
 use fail::fail_point;
 use kvproto::raft_serverpb::{PeerState, RaftApplyState, RegionLocalState};
+use protobuf::Message;
 use raft::eraftpb::Snapshot as RaftSnapshot;
 use tikv_util::time::Instant;
 use tikv_util::{box_err, box_try, defer, error, info, thd_name, warn};
@@ -28,6 +29,7 @@ use crate::store::{self, check_abort, CasualMessage, SnapEntry, SnapKey, SnapMan
 use yatp::pool::{Builder, ThreadPool};
 use yatp::task::future::TaskCell;
 
+use crate::engine_store_ffi::ColumnFamilyType;
 use file_system::{IOType, WithIOType};
 use tikv_util::worker::{Runnable, RunnableWithTimer};
 
@@ -65,6 +67,7 @@ pub enum Task<S> {
         region_id: u64,
         peer_id: u64,
         status: Arc<AtomicUsize>,
+        change_set: kvenginepb::ChangeSet,
     },
     /// Destroy data between [start_key, end_key).
     ///
@@ -112,6 +115,7 @@ struct EngineStoreApplySnapTask {
     status: Arc<AtomicUsize>,
     recv: mpsc::Receiver<Option<PreHandledSnapshot>>,
     pre_handled_snap: Option<PreHandledSnapshot>,
+    change_set: kvenginepb::ChangeSet,
 }
 
 #[derive(Clone)]
@@ -334,6 +338,7 @@ where
         region_id: u64,
         peer_id: u64,
         abort: Arc<AtomicUsize>,
+        change_set: kvenginepb::ChangeSet,
     ) -> Result<PreHandledSnapshot> {
         let timer = Instant::now();
         check_abort(&abort)?;
@@ -341,15 +346,15 @@ where
         let region = region_state.get_region().clone();
         let apply_state = self.get_apply_state(region_id)?;
         let term = apply_state.get_truncated_state().get_term();
-        let idx = apply_state.get_truncated_state().get_index();
-        let snap_key = SnapKey::new(region_id, term, idx);
-        let s = box_try!(self.mgr.get_snapshot_for_applying(&snap_key));
-        if !s.exists() {
-            return Err(box_err!("missing snapshot file {}", s.path()));
-        }
-        check_abort(&abort)?;
-        let res =
-            s.pre_handle_snapshot(self.engine_store_server_helper, &region, peer_id, idx, term);
+        let index = apply_state.get_truncated_state().get_index();
+        let cs_bin = change_set.write_to_bytes().unwrap();
+        let sst_views = vec![
+            (cs_bin.as_slice(), ColumnFamilyType::Write),
+            (cs_bin.as_slice(), ColumnFamilyType::Lock),
+        ];
+        let res = self
+            .engine_store_server_helper
+            .pre_handle_snapshot(&region, peer_id, sst_views, index, term);
 
         info!(
             "pre handle snapshot";
@@ -359,7 +364,11 @@ where
             "time_takes" => ?timer.saturating_elapsed(),
         );
 
-        Ok(res)
+        Ok(PreHandledSnapshot {
+            index,
+            term,
+            inner: res,
+        })
     }
 
     fn get_region_state(&self, region_id: u64) -> Result<(RegionLocalState, [u8; 11])> {
@@ -418,15 +427,9 @@ where
         self.delete_all_in_range(&[Range::new(&start_key, &end_key)])?;
         check_abort(&abort)?;
         fail_point!("apply_snap_cleanup_range");
-
         let apply_state = self.get_apply_state(region_id)?;
         let term = apply_state.get_truncated_state().get_term();
         let idx = apply_state.get_truncated_state().get_index();
-        let snap_key = SnapKey::new(region_id, term, idx);
-        self.mgr.register(snap_key.clone(), SnapEntry::Applying);
-        defer!({
-            self.mgr.deregister(&snap_key, &SnapEntry::Applying);
-        });
         check_abort(&abort)?;
         let timer = Instant::now();
         if let Some(snap) = task.pre_handled_snap {
@@ -443,13 +446,8 @@ where
                 "apply data to engine-store";
                 "region_id" => region_id,
             );
-            let s = box_try!(self.mgr.get_snapshot_for_applying(&snap_key));
-            if !s.exists() {
-                return Err(box_err!("missing snapshot file {}", s.path()));
-            }
-            check_abort(&abort)?;
             let pre_handled_snap =
-                s.pre_handle_snapshot(self.engine_store_server_helper, &region, peer_id, idx, term);
+                self.pre_handle_snapshot(region_id, peer_id, abort.clone(), task.change_set)?;
             self.engine_store_server_helper
                 .apply_pre_handled_snapshot(pre_handled_snap.inner);
         }
@@ -458,6 +456,7 @@ where
         region_state.set_state(PeerState::Normal);
         box_try!(wb.put_msg_cf(CF_RAFT, &region_key, &region_state));
         box_try!(wb.delete_cf(CF_RAFT, &keys::snapshot_raft_state_key(region_id)));
+        box_try!(wb.delete_cf(CF_RAFT, &keys::snapshot_change_set_key(region_id)));
         wb.write().unwrap_or_else(|e| {
             panic!("{} failed to save apply_snap result: {:?}", region_id, e);
         });
@@ -804,14 +803,16 @@ where
                 region_id,
                 peer_id,
                 status,
+                change_set,
             } => {
                 let (sender, receiver) = mpsc::channel();
                 let ctx = self.ctx.clone();
                 let abort = status.clone();
+                let pre_change_set = change_set.clone();
                 if self.pre_handle_snap_cfg.pre_handle_snap {
                     self.pool.spawn(async move {
                         let _ = ctx
-                            .pre_handle_snapshot(region_id, peer_id, abort)
+                            .pre_handle_snapshot(region_id, peer_id, abort, pre_change_set)
                             .map_or_else(|_| sender.send(None), |s| sender.send(Some(s)));
                     });
                 } else {
@@ -824,6 +825,7 @@ where
                     status,
                     recv: receiver,
                     pre_handled_snap: None,
+                    change_set,
                 });
 
                 if self.pending_applies.len() > self.pre_handle_snap_cfg.pool_size {

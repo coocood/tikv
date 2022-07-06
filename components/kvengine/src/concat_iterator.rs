@@ -11,7 +11,7 @@ use crate::{
 
 // ConcatIterator concatenates the sequences defined by several iterators.  (It only works with
 // TableIterators, probably just because it's faster to not be so generic.)
-pub(crate) struct ConcatIterator {
+pub struct ConcatIterator {
     idx: i32,
     iter: Option<Box<TableIterator>>,
     level: LevelHandler,
@@ -31,7 +31,7 @@ impl ConcatIterator {
         }
     }
 
-    pub(crate) fn new_with_tables(tables: Vec<SSTable>, reversed: bool, fill_cache: bool) -> Self {
+    pub fn new_with_tables(tables: Vec<SSTable>, reversed: bool, fill_cache: bool) -> Self {
         let level = LevelHandler::new(1, tables);
         ConcatIterator {
             idx: -1,

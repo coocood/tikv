@@ -42,6 +42,7 @@ use kvproto::raft_serverpb::{
 };
 use pd_client::{new_bucket_stats, BucketMeta, BucketStat};
 use prometheus::local::LocalHistogram;
+use protobuf::Message;
 use raft::eraftpb::{
     ConfChange, ConfChangeType, ConfChangeV2, Entry, EntryType, Snapshot as RaftSnapshot,
 };
@@ -57,6 +58,7 @@ use tikv_util::worker::Scheduler;
 use tikv_util::{box_err, box_try, debug, error, info, safe_panic, slow_log, warn};
 use tikv_util::{Either, MustConsumeVec};
 use time::Timespec;
+use txn_types::Key;
 use uuid::Builder as UuidBuilder;
 
 use self::memtrace::*;
@@ -76,7 +78,7 @@ use crate::store::util::{
     admin_cmd_epoch_lookup, check_region_epoch, compare_region_epoch, is_learner, ChangePeerI,
     ConfChangeKind, KeysInfoFormatter, LatencyInspector,
 };
-use crate::store::{cmd_resp, util, Config, RegionSnapshot, RegionTask};
+use crate::store::{cmd_resp, rlog, util, Config, RegionSnapshot, RegionTask};
 use crate::{bytes_capacity, Error, Result};
 
 use super::metrics::*;
@@ -1516,46 +1518,90 @@ where
         ApplyResult<EK::Snapshot>,
         EngineStoreApplyRes,
     )> {
-        const NONE_STR: &str = "";
-        let requests = req.get_requests();
-        let mut cmds = WriteCmds::with_capacity(requests.len());
-        for req in requests {
-            let cmd_type = req.get_cmd_type();
-            match cmd_type {
-                CmdType::Put => {
-                    let put = req.get_put();
-                    let cf = crate::engine_store_ffi::name_to_cf(put.get_cf());
-                    let (key, value) = (put.get_key(), put.get_value());
-                    if cf != ColumnFamilyType::Lock {
-                        self.metrics.size_diff_hint += key.len() as i64 + value.len() as i64;
-                        self.metrics.written_bytes += key.len() as u64 + value.len() as u64;
-                        self.metrics.written_keys += 1;
-                    }
-                    cmds.push(key, value, WriteCmdType::Put, cf);
+        let mut write_cmds = vec![];
+        let cl = rlog::get_custom_log(req).unwrap();
+        let region_id = self.region_id();
+        match cl.get_type() {
+            TYPE_PREWRITE => cl.iterate_lock(|k, v| {
+                Self::put_lock(&mut write_cmds, k, v);
+                self.metrics.written_keys += 1;
+                self.metrics.written_bytes += (k.len() + v.len()) as u64;
+            }),
+            TYPE_PESSIMISTIC_LOCK => cl.iterate_lock(|k, v| {
+                Self::put_lock(&mut write_cmds, k, v);
+            }),
+            TYPE_COMMIT => cl.iterate_commit(|k, commit_ts| {
+                Self::commit_lock(region_id, &mut write_cmds, ctx, k, commit_ts);
+            }),
+            TYPE_ONE_PC => cl.iterate_one_pc(|k, v, is_extra, del_lock, start_ts, commit_ts| {
+                if is_extra {
+                    return;
                 }
-                CmdType::Delete => {
-                    let del = req.get_delete();
-                    let cf = crate::engine_store_ffi::name_to_cf(del.get_cf());
-                    let key = del.get_key();
-                    if cf != ColumnFamilyType::Lock {
-                        self.metrics.size_diff_hint -= key.len() as i64;
-                        self.metrics.delete_keys_hint += 1;
-                        self.metrics.written_bytes += key.len() as u64;
-                        self.metrics.written_keys += 1;
-                    }
-                    cmds.push(key, NONE_STR.as_ref(), WriteCmdType::Del, cf);
+                self.metrics.written_keys += 1;
+                self.metrics.written_bytes += (k.len() + v.len()) as u64;
+                let mut write_key = Key::from_raw(k).append_ts(commit_ts.into()).into_encoded();
+                let write_type = if v.len() == 0 {
+                    txn_types::WriteType::Delete
+                } else {
+                    txn_types::WriteType::Put
+                };
+                let write = txn_types::Write::new(write_type, start_ts.into(), Some(v.to_vec()));
+                let write_val = write.as_ref().to_bytes();
+                write_cmds.push(WriteCmd::new(
+                    write_key,
+                    write_val,
+                    WriteCmdType::Put,
+                    ColumnFamilyType::Write,
+                ));
+                if del_lock {
+                    Self::del_lock(&mut write_cmds, Key::from_raw(k).into_encoded());
                 }
-                CmdType::IngestSst => {
-                    unreachable!("unexpected ingest sst");
+            }),
+            TYPE_ROLLBACK => cl.iterate_rollback(|k, start_ts, del_lock| {
+                if del_lock {
+                    Self::del_lock(&mut write_cmds, Key::from_raw(k).into_encoded());
                 }
-                CmdType::Snap | CmdType::Get | CmdType::DeleteRange => {
-                    // engine-store will drop table, no need DeleteRange
-                    continue;
-                }
-                CmdType::Prewrite | CmdType::Invalid | CmdType::ReadIndex => {
-                    panic!("invalid cmd type, message maybe currupted");
+            }),
+            TYPE_PESSIMISTIC_ROLLBACK => {
+                cl.iterate_del_lock(|k| {
+                    Self::del_lock(&mut write_cmds, Key::from_raw(k).into_encoded());
+                });
+            }
+            TYPE_ENGINE_META => {
+                let cs = cl.get_change_set().unwrap();
+                if cs.has_ingest_files() {
+                    let cs_bin = cs.write_to_bytes().unwrap();
+                    let sst_views = vec![(cs_bin.as_slice(), ColumnFamilyType::Write)];
+                    let header =
+                        RaftCmdHeader::new(region_id, ctx.exec_log_index, ctx.exec_log_term);
+                    let flash_res = ctx
+                        .engine_store_server_helper
+                        .handle_ingest_sst(sst_views, header);
+                    return Ok((RaftCmdResponse::new(), ApplyResult::None, flash_res));
                 }
             }
+            TYPE_RESOLVE_LOCK => cl.iterate_resolve_lock(|tp, k, ts, del_lock| match tp {
+                TYPE_COMMIT => Self::commit_lock(region_id, &mut write_cmds, ctx, k, ts),
+                TYPE_ROLLBACK => {
+                    if del_lock {
+                        Self::del_lock(&mut write_cmds, Key::from_raw(k).into_encoded());
+                    }
+                }
+                _ => unreachable!("unexpected custom log type: {:?}", tp),
+            }),
+            TYPE_SWITCH_MEM_TABLE => {}
+            _ => panic!("unknown custom log type"),
+        }
+
+        const NONE_STR: &str = "";
+        let mut cmds = WriteCmds::with_capacity(write_cmds.len());
+        for write_cmd in &write_cmds {
+            cmds.push(
+                &write_cmd.key,
+                &write_cmd.val,
+                write_cmd.cmd_type,
+                write_cmd.cf,
+            );
         }
         let flash_res = {
             ctx.engine_store_server_helper.handle_write_raft_cmd(
@@ -1564,6 +1610,71 @@ where
             )
         };
         Ok((RaftCmdResponse::new(), ApplyResult::None, flash_res))
+    }
+
+    fn commit_lock(
+        region_id: u64,
+        write_cmds: &mut Vec<WriteCmd>,
+        ctx: &mut ApplyContext<EK>,
+        k: &[u8],
+        commit_ts: u64,
+    ) {
+        let lock_key = Key::from_raw(k).into_encoded();
+        let lock_bin = ctx
+            .engine_store_server_helper
+            .get_lock_by_key(region_id, &lock_key);
+        let mut lock = txn_types::Lock::parse(&lock_bin).unwrap();
+        let short_value = lock.short_value.take().unwrap_or(vec![]);
+        let write_type = if short_value.is_empty() {
+            txn_types::WriteType::Delete
+        } else {
+            txn_types::WriteType::Put
+        };
+        let write_key = Key::from_raw(k).append_ts(commit_ts.into()).into_encoded();
+        let write = txn_types::Write::new(write_type, lock.ts.into(), Some(short_value));
+        let write_val = write.as_ref().to_bytes();
+        write_cmds.push(WriteCmd::new(
+            write_key,
+            write_val,
+            WriteCmdType::Put,
+            ColumnFamilyType::Write,
+        ));
+        Self::del_lock(write_cmds, lock_key);
+    }
+
+    fn put_lock(write_cmds: &mut Vec<WriteCmd>, raw_key: &[u8], v: &[u8]) {
+        write_cmds.push(WriteCmd::new(
+            Key::from_raw(raw_key).into_encoded(),
+            v.to_vec(),
+            WriteCmdType::Put,
+            ColumnFamilyType::Lock,
+        ));
+    }
+
+    fn del_lock(write_cmds: &mut Vec<WriteCmd>, encoded_lock_key: Vec<u8>) {
+        write_cmds.push(WriteCmd::new(
+            encoded_lock_key,
+            vec![],
+            WriteCmdType::Del,
+            ColumnFamilyType::Lock,
+        ));
+    }
+}
+
+struct WriteCmd {
+    key: Vec<u8>,
+    val: Vec<u8>,
+    cmd_type: WriteCmdType,
+    cf: ColumnFamilyType,
+}
+impl WriteCmd {
+    fn new(key: Vec<u8>, val: Vec<u8>, cmd_type: WriteCmdType, cf: ColumnFamilyType) -> Self {
+        Self {
+            key,
+            val,
+            cmd_type,
+            cf,
+        }
     }
 }
 

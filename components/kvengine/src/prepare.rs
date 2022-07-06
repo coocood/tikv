@@ -1,5 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::sync::Arc;
 use std::{collections::HashMap, io::Write, path::PathBuf};
 
 use bytes::{Buf, Bytes};
@@ -71,7 +72,7 @@ impl EngineCore {
         let mut msg_count = 0;
         for (&id, &is_l0) in &ids {
             if let Ok(file) = self.open_sstable_file(id) {
-                cs.add_file(id, file, is_l0, self.cache.clone())?;
+                cs.add_file(id, Arc::new(file), is_l0, Some(self.cache.clone()))?;
                 continue;
             }
             let fs = self.fs.clone();
@@ -91,7 +92,7 @@ impl EngineCore {
                         errors.push(err.into());
                     } else {
                         let file = self.open_sstable_file(id)?;
-                        cs.add_file(id, file, is_l0, self.cache.clone())?;
+                        cs.add_file(id, Arc::new(file), is_l0, Some(self.cache.clone()))?;
                     }
                 }
                 Err(err) => {
@@ -109,22 +110,16 @@ impl EngineCore {
     fn write_local_file(&self, id: u64, data: Bytes, use_direct_io: bool) -> std::io::Result<()> {
         let local_file_name = self.local_file_path(id);
         let tmp_file_name = self.tmp_file_path(id);
-        if use_direct_io {
-            let mut writer =
-                file_system::DirectWriter::new(self.rate_limiter.clone(), IOType::Compaction);
-            writer.write_to_file(data.chunk(), &tmp_file_name)?;
-        } else {
-            let mut file = std::fs::File::create(&tmp_file_name)?;
-            let mut start_off = 0;
-            let write_batch_size = 256 * 1024;
-            while start_off < data.len() {
-                self.rate_limiter
-                    .request(IOType::Compaction, IOOp::Write, write_batch_size);
-                let end_off = std::cmp::min(start_off + write_batch_size, data.len());
-                file.write_all(&data[start_off..end_off])?;
-                file.sync_data()?;
-                start_off = end_off;
-            }
+        let mut file = std::fs::File::create(&tmp_file_name)?;
+        let mut start_off = 0;
+        let write_batch_size = 256 * 1024;
+        while start_off < data.len() {
+            self.rate_limiter
+                .request(IOType::Compaction, IOOp::Write, write_batch_size);
+            let end_off = std::cmp::min(start_off + write_batch_size, data.len());
+            file.write_all(&data[start_off..end_off])?;
+            file.sync_data()?;
+            start_off = end_off;
         }
         std::fs::rename(&tmp_file_name, &local_file_name)
     }

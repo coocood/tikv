@@ -6,13 +6,14 @@ pub mod fsm;
 pub mod memory;
 pub mod metrics;
 pub mod msg;
-pub mod transport;
 pub mod rlog;
+pub mod transport;
 #[macro_use]
 pub mod util;
 
 mod async_io;
 mod bootstrap;
+mod cloud_helper;
 mod compaction_guard;
 mod hibernate_state;
 mod local_metrics;
@@ -71,4 +72,5 @@ pub use self::worker::{
 pub use self::worker::{CheckLeaderRunner, CheckLeaderTask};
 pub use self::worker::{KeyEntry, LocalReader, RegionTask};
 pub use self::worker::{SplitCheckRunner, SplitCheckTask};
+pub use cloud_helper::*;
 pub use rlog::*;

@@ -437,6 +437,7 @@ pub struct PersistSnapshotResult {
     /// prev_region is the region before snapshot applied.
     pub prev_region: metapb::Region,
     pub region: metapb::Region,
+    pub change_set: kvenginepb::ChangeSet,
     pub destroy_regions: Vec<metapb::Region>,
 }
 
@@ -2530,6 +2531,7 @@ where
         if let HandleReadyResult::Snapshot {
             msgs,
             snap_region,
+            change_set,
             destroy_regions,
             last_first_index,
         } = res
@@ -2544,6 +2546,7 @@ where
                 persist_res: Some(PersistSnapshotResult {
                     prev_region: self.region().clone(),
                     region: snap_region,
+                    change_set,
                     destroy_regions,
                 }),
             });

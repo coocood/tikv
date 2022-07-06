@@ -10,6 +10,7 @@ use std::{
 use bytes::{Buf, Bytes};
 use moka::sync::SegmentedCache;
 
+use crate::table::sstable::File;
 use crate::{
     meta::is_move_down,
     table::sstable::{BlockCacheKey, L0Table, LocalFile, SSTable},
@@ -48,15 +49,15 @@ impl ChangeSet {
     pub fn add_file(
         &mut self,
         id: u64,
-        file: LocalFile,
+        file: Arc<dyn File>,
         is_l0: bool,
-        cache: SegmentedCache<BlockCacheKey, Bytes>,
+        cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
     ) -> Result<()> {
         if is_l0 {
-            let l0_table = L0Table::new(Arc::new(file), Some(cache))?;
+            let l0_table = L0Table::new(file, cache)?;
             self.l0_tables.insert(id, l0_table);
         } else {
-            let ln_table = SSTable::new(Arc::new(file), Some(cache))?;
+            let ln_table = SSTable::new(file, cache)?;
             self.ln_tables.insert(id, ln_table);
         }
         Ok(())

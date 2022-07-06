@@ -52,6 +52,7 @@ pub const RAFT_LOG_SUFFIX: u8 = 0x01;
 pub const RAFT_STATE_SUFFIX: u8 = 0x02;
 pub const APPLY_STATE_SUFFIX: u8 = 0x03;
 pub const SNAPSHOT_RAFT_STATE_SUFFIX: u8 = 0x04;
+pub const SNAPSHOT_CHANGE_SET_SUFFIX: u8 = 0x05;
 
 // For region meta
 pub const REGION_STATE_SUFFIX: u8 = 0x01;
@@ -97,6 +98,10 @@ pub fn raft_state_key(region_id: u64) -> [u8; 11] {
 
 pub fn snapshot_raft_state_key(region_id: u64) -> [u8; 11] {
     make_region_prefix(region_id, SNAPSHOT_RAFT_STATE_SUFFIX)
+}
+
+pub fn snapshot_change_set_key(region_id: u64) -> [u8; 11] {
+    make_region_prefix(region_id, SNAPSHOT_CHANGE_SET_SUFFIX)
 }
 
 pub fn apply_state_key(region_id: u64) -> [u8; 11] {

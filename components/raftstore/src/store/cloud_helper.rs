@@ -1,0 +1,288 @@
+// Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
+
+use crate::engine_store_ffi;
+use byteorder::{ByteOrder, LittleEndian};
+use bytes::{Buf, Bytes};
+use collections::HashMap;
+use kvengine::dfs::DFS;
+use kvengine::table::sstable::{InMemFile, LocalFile};
+use kvengine::{is_move_down, new_filename, new_tmp_filename, table, ChangeSet};
+use kvproto::metapb;
+use parking_lot::Mutex;
+use protobuf::Message;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
+use tikv_util::codec::bytes::BytesEncoder;
+use tikv_util::codec::number::NumberEncoder;
+use tikv_util::error;
+
+#[derive(Clone)]
+pub(crate) struct CloudHelper {
+    dfs: Arc<dyn DFS>,
+}
+
+impl CloudHelper {
+    pub(crate) fn new(dfs: Arc<dyn DFS>) -> Self {
+        Self { dfs }
+    }
+}
+
+impl CloudHelper {
+    pub(crate) fn prepare_change_set(
+        &self,
+        cs: kvenginepb::ChangeSet,
+        cf: usize,
+    ) -> kvengine::Result<ChangeSet> {
+        let mut ids = HashMap::default();
+        let mut cs = ChangeSet::new(cs);
+        if cs.has_snapshot() {
+            let snap = cs.get_snapshot();
+            for l0 in snap.get_l0_creates() {
+                ids.insert(l0.id, true);
+            }
+            for ln in snap.get_table_creates() {
+                if ln.cf as usize == cf {
+                    ids.insert(ln.id, false);
+                }
+            }
+        }
+        if cs.has_ingest_files() {
+            let ingest_files = cs.get_ingest_files();
+            for l0 in ingest_files.get_l0_creates() {
+                ids.insert(l0.id, true);
+            }
+            for tbl in ingest_files.get_table_creates() {
+                if tbl.cf as usize == cf {
+                    ids.insert(tbl.id, false);
+                }
+            }
+        }
+        self.load_tables_by_ids(cs.shard_id, cs.shard_ver, ids, &mut cs)?;
+        Ok(cs)
+    }
+
+    fn load_tables_by_ids(
+        &self,
+        shard_id: u64,
+        shard_ver: u64,
+        ids: HashMap<u64, bool>,
+        cs: &mut ChangeSet,
+    ) -> kvengine::Result<()> {
+        let (result_tx, result_rx) = tikv_util::mpsc::bounded(ids.len());
+        let runtime = self.dfs.get_runtime();
+        let opts = kvengine::dfs::Options::new(shard_id, shard_ver);
+        let mut msg_count = 0;
+        for (&id, &is_l0) in &ids {
+            let fs = self.dfs.clone();
+            let tx = result_tx.clone();
+            runtime.spawn(async move {
+                let res = fs.read_file(id, opts).await;
+                tx.send(res.map(|data| (id, is_l0, data))).unwrap();
+            });
+            msg_count += 1;
+        }
+        let mut errors = vec![];
+        for _ in 0..msg_count {
+            match result_rx.recv().unwrap() {
+                Ok((id, is_l0, data)) => {
+                    let file = InMemFile::new(id, data);
+                    cs.add_file(id, Arc::new(file), is_l0, None).unwrap();
+                }
+                Err(err) => {
+                    error!("prefetch failed {:?}", &err);
+                    errors.push(err);
+                }
+            }
+        }
+        if !errors.is_empty() {
+            return Err(errors.pop().unwrap().into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn make_sst_reader(&self, cs_pb: kvenginepb::ChangeSet) -> CloudSstReader {
+        let cs = self.prepare_change_set(cs_pb, 0).unwrap();
+        CloudSstReader::new(&cs)
+    }
+
+    pub(crate) fn make_lock_sst_reader(&self, cs_pb: kvenginepb::ChangeSet) -> CloudLockSstReader {
+        let cs = self.prepare_change_set(cs_pb, 1).unwrap();
+        CloudLockSstReader::new(&cs)
+    }
+}
+
+pub struct CloudSstReader {
+    iter: Box<dyn kvengine::table::Iterator>,
+    key_buf: Vec<u8>,
+    val_buf: Vec<u8>,
+    start: Vec<u8>,
+    end: Vec<u8>,
+}
+
+impl CloudSstReader {
+    pub fn new(cs: &kvengine::ChangeSet) -> Self {
+        let mut iter = new_table_iterator(&cs, 0);
+        let (start, end) = if cs.has_snapshot() {
+            let snap = cs.get_snapshot();
+            (snap.start.clone(), snap.end.clone())
+        } else {
+            (vec![], vec![])
+        };
+        let mut reader = Self {
+            iter,
+            key_buf: vec![],
+            val_buf: vec![],
+            start,
+            end,
+        };
+        reader.iter.seek(&reader.start);
+        reader.sync_iter();
+        reader
+    }
+
+    pub fn ffi_remained(&self) -> u8 {
+        (!self.key_buf.is_empty()) as u8
+    }
+
+    pub fn ffi_key(&self) -> engine_store_ffi::BaseBuffView {
+        self.key_buf.as_slice().into()
+    }
+
+    pub fn ffi_val(&self) -> engine_store_ffi::BaseBuffView {
+        self.val_buf.as_slice().into()
+    }
+
+    fn sync_iter(&mut self) {
+        self.key_buf.truncate(0);
+        if self.iter.valid() {
+            if !self.end.is_empty() && self.iter.key() >= self.end.as_slice() {
+                return;
+            }
+            let tbl_val = self.iter.value();
+            self.key_buf.encode_bytes(self.iter.key(), false).unwrap();
+            let mut user_meta = tbl_val.user_meta();
+            let start_ts = user_meta.get_u64_le();
+            let commit_ts = user_meta.get_u64_le();
+            self.key_buf.encode_u64_desc(commit_ts);
+            self.val_buf.encode_u64_le(start_ts);
+            self.val_buf.extend_from_slice(tbl_val.get_value());
+        }
+    }
+
+    pub fn ffi_next(&mut self) {
+        if self.iter.valid() && self.iter.next_version() {
+            self.sync_iter();
+            return;
+        }
+        self.iter.next();
+        self.sync_iter();
+    }
+}
+
+pub struct CloudLockSstReader {
+    iter: Box<dyn kvengine::table::Iterator>,
+    start: Vec<u8>,
+    end: Vec<u8>,
+}
+
+impl CloudLockSstReader {
+    pub fn new(cs: &kvengine::ChangeSet) -> Self {
+        let mut iter = new_table_iterator(&cs, 1);
+        let (start, end) = if cs.has_snapshot() {
+            let snap = cs.get_snapshot();
+            (snap.start.clone(), snap.end.clone())
+        } else {
+            (vec![], vec![])
+        };
+        let mut reader = Self { iter, start, end };
+        reader.iter.seek(&reader.start);
+        reader
+    }
+
+    pub fn ffi_remained(&self) -> u8 {
+        let remained = if self.iter.valid() {
+            self.end.is_empty() || self.iter.key() < self.start.as_slice()
+        } else {
+            false
+        };
+        remained as u8
+    }
+
+    pub fn ffi_key(&self) -> engine_store_ffi::BaseBuffView {
+        self.iter.key().into()
+    }
+
+    pub fn ffi_val(&self) -> engine_store_ffi::BaseBuffView {
+        self.iter.value().get_value().into()
+    }
+
+    pub fn ffi_next(&mut self) {
+        self.iter.next();
+        while self.iter.valid() && kvengine::table::is_deleted(self.iter.value().meta) {
+            self.iter.next();
+        }
+    }
+}
+
+fn new_table_iterator(cs: &kvengine::ChangeSet, cf: usize) -> Box<dyn kvengine::table::Iterator> {
+    let mut l0_tables = vec![];
+    for l0 in cs.l0_tables.values() {
+        l0_tables.push(l0.clone())
+    }
+    l0_tables.sort_unstable_by(|a, b| a.version().cmp(&b.version()));
+    let mut iters: Vec<Box<dyn table::Iterator>> = vec![];
+    for l0_tbl in l0_tables {
+        if let Some(cf_tbl) = l0_tbl.get_cf(cf) {
+            let iter = cf_tbl.new_iterator(false, false);
+            iters.push(iter);
+        }
+    }
+    for level in 1..=kvengine::CF_LEVELS[cf] {
+        if let Some(iter) = new_level_iterator(&cs, cf, level) {
+            iters.push(iter);
+        }
+    }
+    kvengine::table::new_merge_iterator(iters, false)
+}
+
+fn new_level_iterator(
+    cs: &kvengine::ChangeSet,
+    cf: usize,
+    level: usize,
+) -> Option<Box<dyn kvengine::table::Iterator>> {
+    let mut tables = vec![];
+    let table_creates = if cs.has_snapshot() {
+        cs.get_snapshot().get_table_creates()
+    } else {
+        cs.get_ingest_files().get_table_creates()
+    };
+    for tbl in table_creates {
+        if tbl.get_cf() as usize != cf || tbl.level as usize != level {
+            continue;
+        }
+        tables.push(cs.ln_tables.get(&tbl.get_id()).unwrap().clone())
+    }
+    if tables.is_empty() {
+        return None;
+    }
+    tables.sort_unstable_by(|a, b| a.smallest().cmp(b.smallest()));
+    Some(Box::new(kvengine::ConcatIterator::new_with_tables(
+        tables, false, false,
+    )))
+}
+
+pub fn decode_snap_data(data: &[u8]) -> crate::Result<(metapb::Region, kvenginepb::ChangeSet)> {
+    let mut offset = 0;
+    let size1 = LittleEndian::read_u32(data) as usize;
+    offset += 4;
+    let mut region = metapb::Region::default();
+    region.merge_from_bytes(&data[offset..(offset + size1)])?;
+    offset += size1;
+    let size2 = LittleEndian::read_u32(&data[offset..]) as usize;
+    offset += 4;
+    let mut change_set = kvenginepb::ChangeSet::default();
+    change_set.merge_from_bytes(&data[offset..(offset + size2)])?;
+    Ok((region, change_set))
+}

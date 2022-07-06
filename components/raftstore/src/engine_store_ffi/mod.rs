@@ -29,7 +29,7 @@ use crate::engine_store_ffi::interfaces::root::DB::{
     SSTReaderInterfaces, SSTView, SSTViewVec, RAFT_STORE_PROXY_MAGIC_NUMBER,
     RAFT_STORE_PROXY_VERSION,
 };
-use crate::store::LockCFFileReader;
+use crate::store::{CloudHelper, CloudSstReader};
 use std::pin::Pin;
 use std::time;
 
@@ -58,6 +58,7 @@ pub struct RaftStoreProxy {
     key_manager: Option<Arc<DataKeyManager>>,
     read_index_client: Box<dyn read_index_helper::ReadIndex>,
     kv_engine: std::sync::RwLock<Option<engine_rocks::RocksEngine>>,
+    cloud_helper: CloudHelper,
 }
 
 pub trait RaftStoreProxyFFI: Sync {
@@ -74,12 +75,14 @@ impl RaftStoreProxy {
         key_manager: Option<Arc<DataKeyManager>>,
         read_index_client: Box<dyn read_index_helper::ReadIndex>,
         kv_engine: std::sync::RwLock<Option<engine_rocks::RocksEngine>>,
+        dfs: Arc<dyn kvengine::dfs::DFS>,
     ) -> Self {
         RaftStoreProxy {
             status,
             key_manager,
             read_index_client,
             kv_engine,
+            cloud_helper: CloudHelper::new(dfs),
         }
     }
 }
@@ -507,12 +510,8 @@ pub extern "C" fn ffi_handle_link_file(
 }
 
 impl SSTReaderPtr {
-    unsafe fn as_mut_lock(&mut self) -> &mut LockCFFileReader {
-        &mut *(self.inner as *mut LockCFFileReader)
-    }
-
-    unsafe fn as_mut(&mut self) -> &mut SSTFileReader {
-        &mut *(self.inner as *mut SSTFileReader)
+    unsafe fn as_mut(&mut self) -> &mut CloudSstReader {
+        &mut *(self.inner as *mut CloudSstReader)
     }
 }
 
@@ -526,62 +525,47 @@ unsafe extern "C" fn ffi_make_sst_reader(
     view: SSTView,
     proxy_ptr: RaftStoreProxyPtr,
 ) -> SSTReaderPtr {
-    let path = std::str::from_utf8_unchecked(view.path.to_slice());
-    let key_manager = &proxy_ptr.as_ref().key_manager;
-    match view.type_ {
-        ColumnFamilyType::Lock => {
-            LockCFFileReader::ffi_get_cf_file_reader(path, key_manager.as_ref()).into()
-        }
-        _ => SSTFileReader::ffi_get_cf_file_reader(path, key_manager.clone()).into(),
-    }
+    let cs_bin = view.path.to_slice();
+    let mut cs_pb = kvenginepb::ChangeSet::default();
+    cs_pb.merge_from_bytes(cs_bin).unwrap();
+    let cloud_helper = &proxy_ptr.as_ref().cloud_helper;
+    let ptr = if view.type_ == ColumnFamilyType::Lock {
+        let lock_sst_reader = cloud_helper.make_lock_sst_reader(cs_pb);
+        Box::into_raw(Box::new(lock_sst_reader)) as RawVoidPtr
+    } else {
+        let sst_reader = cloud_helper.make_sst_reader(cs_pb);
+        Box::into_raw(Box::new(sst_reader)) as RawVoidPtr
+    };
+    ptr.into()
 }
 
 unsafe extern "C" fn ffi_sst_reader_remained(
     mut reader: SSTReaderPtr,
     type_: ColumnFamilyType,
 ) -> u8 {
-    match type_ {
-        ColumnFamilyType::Lock => reader.as_mut_lock().ffi_remained(),
-        _ => reader.as_mut().ffi_remained(),
-    }
+    reader.as_mut().ffi_remained()
 }
 
 unsafe extern "C" fn ffi_sst_reader_key(
     mut reader: SSTReaderPtr,
     type_: ColumnFamilyType,
 ) -> BaseBuffView {
-    match type_ {
-        ColumnFamilyType::Lock => reader.as_mut_lock().ffi_key(),
-        _ => reader.as_mut().ffi_key(),
-    }
+    reader.as_mut().ffi_key()
 }
 
 unsafe extern "C" fn ffi_sst_reader_val(
     mut reader: SSTReaderPtr,
     type_: ColumnFamilyType,
 ) -> BaseBuffView {
-    match type_ {
-        ColumnFamilyType::Lock => reader.as_mut_lock().ffi_val(),
-        _ => reader.as_mut().ffi_val(),
-    }
+    reader.as_mut().ffi_val()
 }
 
 unsafe extern "C" fn ffi_sst_reader_next(mut reader: SSTReaderPtr, type_: ColumnFamilyType) {
-    match type_ {
-        ColumnFamilyType::Lock => reader.as_mut_lock().ffi_next(),
-        _ => reader.as_mut().ffi_next(),
-    }
+    reader.as_mut().ffi_next();
 }
 
 unsafe extern "C" fn ffi_gc_sst_reader(reader: SSTReaderPtr, type_: ColumnFamilyType) {
-    match type_ {
-        ColumnFamilyType::Lock => {
-            Box::from_raw(reader.inner as *mut LockCFFileReader);
-        }
-        _ => {
-            Box::from_raw(reader.inner as *mut SSTFileReader);
-        }
-    }
+    Box::from_raw(reader.inner as *mut CloudSstReader);
 }
 
 impl RaftStoreProxyFFIHelper {
@@ -1029,6 +1013,12 @@ impl EngineStoreServerHelper {
         debug_assert!(self.fn_set_store.is_some());
         let store = ProtoMsgBaseBuff::new(&store);
         unsafe { (self.fn_set_store.into_inner())(self.inner, Pin::new(&store).into()) }
+    }
+
+    pub fn get_lock_by_key(&self, region_id: u64, key: &[u8]) -> Vec<u8> {
+        unsafe { (self.fn_get_lock_by_key.into_inner())(self.inner, region_id, key.into()) }
+            .to_slice()
+            .to_vec()
     }
 }
 

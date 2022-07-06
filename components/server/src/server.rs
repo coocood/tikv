@@ -151,6 +151,7 @@ pub unsafe fn run_tikv(config: TiKvConfig, engine_store_server_helper: &EngineSt
                     SysQuota::cpu_cores_quota() as usize * 2,
                 )),
                 std::sync::RwLock::new(None),
+                tikv.dfs.clone(),
             );
 
             let proxy_helper = {
@@ -271,6 +272,7 @@ struct TiKVServer<ER: RaftEngine> {
     env: Arc<Environment>,
     background_worker: Worker,
     quota_limiter: Arc<QuotaLimiter>,
+    dfs: Arc<dyn kvengine::dfs::DFS>,
 }
 
 struct TiKVEngines<EK: KvEngine, ER: RaftEngine> {
@@ -341,7 +343,15 @@ impl<ER: RaftEngine> TiKVServer<ER> {
             config.quota.foreground_read_bandwidth,
             config.quota.max_delay_duration,
         ));
-
+        let dfs_conf = &config.dfs;
+        let dfs = Arc::new(kvengine::dfs::S3FS::new(
+            dfs_conf.prefix.clone(),
+            dfs_conf.s3_endpoint.clone(),
+            dfs_conf.s3_key_id.clone(),
+            dfs_conf.s3_secret_key.clone(),
+            dfs_conf.s3_region.clone(),
+            dfs_conf.s3_bucket.clone(),
+        ));
         TiKVServer {
             config,
             cfg_controller: Some(cfg_controller),
@@ -366,6 +376,7 @@ impl<ER: RaftEngine> TiKVServer<ER> {
             flow_info_sender: None,
             flow_info_receiver: None,
             quota_limiter,
+            dfs,
         }
     }
 

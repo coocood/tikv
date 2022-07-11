@@ -2248,18 +2248,7 @@ where
         let is_snapshot = msg.get_message().has_snapshot();
 
         // TODO: spin off the I/O code (delete_snapshot)
-        let regions_to_destroy = match self.check_snapshot(&msg)? {
-            Either::Left(key) => {
-                // If the snapshot file is not used again, then it's OK to
-                // delete them here. If the snapshot file will be reused when
-                // receiving, then it will fail to pass the check again, so
-                // missing snapshot files should not be noticed.
-                let s = self.ctx.snap_mgr.get_snapshot_for_applying(&key)?;
-                self.ctx.snap_mgr.delete_snapshot(&key, s.as_ref(), false);
-                return Ok(());
-            }
-            Either::Right(v) => v,
-        };
+        let regions_to_destroy = self.check_snapshot(&msg)?;
 
         if util::is_vote_msg(msg.get_message()) || msg_type == MessageType::MsgTimeoutNow {
             if self.fsm.hibernate_state.group_state() != GroupState::Chaos {
@@ -2637,11 +2626,13 @@ where
     // Returns `Vec<(u64, bool)>` indicated (source_region_id, merge_to_this_peer) if the `msg`
     // doesn't contain a snapshot or this snapshot doesn't conflict with any other snapshots or regions.
     // Otherwise a `SnapKey` is returned.
-    fn check_snapshot(&mut self, msg: &RaftMessage) -> Result<Either<SnapKey, Vec<(u64, bool)>>> {
+    fn check_snapshot(&mut self, msg: &RaftMessage) -> Result<Vec<(u64, bool)>> {
         if !msg.get_message().has_snapshot() {
-            return Ok(Either::Right(vec![]));
+            return Ok(vec![]);
         }
-
+        // TODO(x)
+        return Ok(vec![]);
+        /*
         let region_id = msg.get_region_id();
         let snap = msg.get_message().get_snapshot();
         let key = SnapKey::from_region_snap(region_id, snap);
@@ -2821,6 +2812,7 @@ where
         meta.pending_snapshot_regions.push(snap_region);
 
         Ok(Either::Right(regions_to_destroy))
+        */
     }
 
     fn destroy_regions_for_snapshot(&mut self, regions_to_destroy: Vec<(u64, bool)>) {

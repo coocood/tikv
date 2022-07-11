@@ -1521,53 +1521,57 @@ where
         let mut write_cmds = vec![];
         let cl = rlog::get_custom_log(req).unwrap();
         let region_id = self.region_id();
-        match cl.get_type() {
-            TYPE_PREWRITE => cl.iterate_lock(|k, v| {
+        let tp = cl.get_type();
+        match tp {
+            rlog::TYPE_PREWRITE => cl.iterate_lock(|k, v| {
                 Self::put_lock(&mut write_cmds, k, v);
                 self.metrics.written_keys += 1;
                 self.metrics.written_bytes += (k.len() + v.len()) as u64;
             }),
-            TYPE_PESSIMISTIC_LOCK => cl.iterate_lock(|k, v| {
+            rlog::TYPE_PESSIMISTIC_LOCK => cl.iterate_lock(|k, v| {
                 Self::put_lock(&mut write_cmds, k, v);
             }),
-            TYPE_COMMIT => cl.iterate_commit(|k, commit_ts| {
+            rlog::TYPE_COMMIT => cl.iterate_commit(|k, commit_ts| {
                 Self::commit_lock(region_id, &mut write_cmds, ctx, k, commit_ts);
             }),
-            TYPE_ONE_PC => cl.iterate_one_pc(|k, v, is_extra, del_lock, start_ts, commit_ts| {
-                if is_extra {
-                    return;
-                }
-                self.metrics.written_keys += 1;
-                self.metrics.written_bytes += (k.len() + v.len()) as u64;
-                let mut write_key = Key::from_raw(k).append_ts(commit_ts.into()).into_encoded();
-                let write_type = if v.len() == 0 {
-                    txn_types::WriteType::Delete
-                } else {
-                    txn_types::WriteType::Put
-                };
-                let write = txn_types::Write::new(write_type, start_ts.into(), Some(v.to_vec()));
-                let write_val = write.as_ref().to_bytes();
-                write_cmds.push(WriteCmd::new(
-                    write_key,
-                    write_val,
-                    WriteCmdType::Put,
-                    ColumnFamilyType::Write,
-                ));
+            rlog::TYPE_ONE_PC => {
+                cl.iterate_one_pc(|k, v, is_extra, del_lock, start_ts, commit_ts| {
+                    if is_extra {
+                        return;
+                    }
+                    self.metrics.written_keys += 1;
+                    self.metrics.written_bytes += (k.len() + v.len()) as u64;
+                    let mut write_key = Key::from_raw(k).append_ts(commit_ts.into()).into_encoded();
+                    let write_type = if v.len() == 0 {
+                        txn_types::WriteType::Delete
+                    } else {
+                        txn_types::WriteType::Put
+                    };
+                    let write =
+                        txn_types::Write::new(write_type, start_ts.into(), Some(v.to_vec()));
+                    let write_val = write.as_ref().to_bytes();
+                    write_cmds.push(WriteCmd::new(
+                        write_key,
+                        write_val,
+                        WriteCmdType::Put,
+                        ColumnFamilyType::Write,
+                    ));
+                    if del_lock {
+                        Self::del_lock(&mut write_cmds, Key::from_raw(k).into_encoded());
+                    }
+                })
+            }
+            rlog::TYPE_ROLLBACK => cl.iterate_rollback(|k, start_ts, del_lock| {
                 if del_lock {
                     Self::del_lock(&mut write_cmds, Key::from_raw(k).into_encoded());
                 }
             }),
-            TYPE_ROLLBACK => cl.iterate_rollback(|k, start_ts, del_lock| {
-                if del_lock {
-                    Self::del_lock(&mut write_cmds, Key::from_raw(k).into_encoded());
-                }
-            }),
-            TYPE_PESSIMISTIC_ROLLBACK => {
+            rlog::TYPE_PESSIMISTIC_ROLLBACK => {
                 cl.iterate_del_lock(|k| {
                     Self::del_lock(&mut write_cmds, Key::from_raw(k).into_encoded());
                 });
             }
-            TYPE_ENGINE_META => {
+            rlog::TYPE_ENGINE_META => {
                 let cs = cl.get_change_set().unwrap();
                 if cs.has_ingest_files() {
                     let cs_bin = cs.write_to_bytes().unwrap();
@@ -1580,16 +1584,16 @@ where
                     return Ok((RaftCmdResponse::new(), ApplyResult::None, flash_res));
                 }
             }
-            TYPE_RESOLVE_LOCK => cl.iterate_resolve_lock(|tp, k, ts, del_lock| match tp {
-                TYPE_COMMIT => Self::commit_lock(region_id, &mut write_cmds, ctx, k, ts),
-                TYPE_ROLLBACK => {
+            rlog::TYPE_RESOLVE_LOCK => cl.iterate_resolve_lock(|tp, k, ts, del_lock| match tp {
+                rlog::TYPE_COMMIT => Self::commit_lock(region_id, &mut write_cmds, ctx, k, ts),
+                rlog::TYPE_ROLLBACK => {
                     if del_lock {
                         Self::del_lock(&mut write_cmds, Key::from_raw(k).into_encoded());
                     }
                 }
                 _ => unreachable!("unexpected custom log type: {:?}", tp),
             }),
-            TYPE_SWITCH_MEM_TABLE => {}
+            rlog::TYPE_SWITCH_MEM_TABLE => {}
             _ => panic!("unknown custom log type"),
         }
 

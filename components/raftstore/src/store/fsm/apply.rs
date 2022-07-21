@@ -1613,6 +1613,34 @@ where
                 RaftCmdHeader::new(self.region.get_id(), ctx.exec_log_index, ctx.exec_log_term),
             )
         };
+        if tp == rlog::TYPE_ENGINE_META
+            && self.apply_state.get_truncated_state().get_index() < self.apply_state.applied_index
+        {
+            let mut truncated_state = RaftTruncatedState::new();
+            truncated_state.set_index(self.apply_state.applied_index);
+            truncated_state.set_term(self.applied_index_term);
+            let mut request = AdminRequest::new();
+            request.set_cmd_type(AdminCmdType::CompactLog);
+            let compact_log = request.mut_compact_log();
+            compact_log.set_compact_index(truncated_state.get_index());
+            compact_log.set_compact_term(truncated_state.get_term());
+            let response = AdminResponse::new();
+            let compact_log_res = ctx.engine_store_server_helper.handle_admin_raft_cmd(
+                &request,
+                &response,
+                RaftCmdHeader::new(self.region.get_id(), ctx.exec_log_index, ctx.exec_log_term),
+            );
+            if let EngineStoreApplyRes::Persist = compact_log_res {
+                self.apply_state
+                    .set_truncated_state(truncated_state.clone());
+                let first_index = peer_storage::first_index(&self.apply_state);
+                let apply_res = ApplyResult::Res(ExecResult::CompactLog {
+                    state: truncated_state,
+                    first_index,
+                });
+                return Ok((RaftCmdResponse::new(), apply_res, compact_log_res));
+            }
+        }
         Ok((RaftCmdResponse::new(), ApplyResult::None, flash_res))
     }
 

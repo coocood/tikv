@@ -808,6 +808,7 @@ where
                 let (sender, receiver) = mpsc::channel();
                 let ctx = self.ctx.clone();
                 let abort = status.clone();
+                info!("pre handle snapshot change set {:?}", &change_set);
                 let pre_change_set = change_set.clone();
                 if self.pre_handle_snap_cfg.pre_handle_snap {
                     self.pool.spawn(async move {

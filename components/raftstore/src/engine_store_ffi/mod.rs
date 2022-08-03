@@ -29,7 +29,7 @@ use crate::engine_store_ffi::interfaces::root::DB::{
     SSTReaderInterfaces, SSTView, SSTViewVec, RAFT_STORE_PROXY_MAGIC_NUMBER,
     RAFT_STORE_PROXY_VERSION,
 };
-use crate::store::{CloudHelper, CloudSstReader};
+use crate::store::{CloudHelper, CloudLockSstReader, CloudSstReader};
 use std::pin::Pin;
 use std::time;
 
@@ -565,7 +565,11 @@ unsafe extern "C" fn ffi_sst_reader_next(mut reader: SSTReaderPtr, type_: Column
 }
 
 unsafe extern "C" fn ffi_gc_sst_reader(reader: SSTReaderPtr, type_: ColumnFamilyType) {
-    Box::from_raw(reader.inner as *mut CloudSstReader);
+    if type_ == ColumnFamilyType::Lock {
+        Box::from_raw(reader.inner as *mut CloudLockSstReader);
+    } else {
+        Box::from_raw(reader.inner as *mut CloudSstReader);
+    }
 }
 
 impl RaftStoreProxyFFIHelper {

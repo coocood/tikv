@@ -83,7 +83,7 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
             req.take_primary_prefix_column_ids(),
         )?;
         if let Some(rate) = ndv_rate {
-            table_scanner.sample_rows(rate);
+            table_scanner.sample_rows(rate)?;
         }
         Ok(Self {
             data: table_scanner,

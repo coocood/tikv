@@ -3,7 +3,7 @@
 use std::{marker::PhantomData, time::Duration};
 
 use api_version::KvFormat;
-use tikv_util::time::Instant;
+use tikv_util::{codec::next_prefix_of, time::Instant};
 use yatp::task::future::reschedule;
 
 use super::{OwnedKvPairEntry, Storage, range::*, ranges_iter::*};
@@ -28,10 +28,10 @@ pub struct RangesScanner<T, F> {
 
     scanned_rows_per_range: Vec<usize>,
 
-    // The following fields are only used for calculating scanned range. Scanned range is only
-    // useful in streaming mode, where the client need to know the underlying physical data range
-    // of each response slice, so that partial retry can be non-overlapping.
+    // Streaming and paging use these bounds for non-overlapping retries.
+    // Skip scans also need the current interval to clamp every seek.
     is_scanned_range_aware: bool,
+    skip_scan: bool,
     current_range: IntervalRange,
     working_range_begin_key: Vec<u8>,
     working_range_end_key: Vec<u8>,
@@ -98,6 +98,7 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
             load_commit_ts,
             scanned_rows_per_range: Vec::with_capacity(ranges_len),
             is_scanned_range_aware,
+            skip_scan: false,
             current_range: IntervalRange {
                 lower_inclusive: Vec::with_capacity(KEY_BUFFER_CAPACITY),
                 upper_exclusive: Vec::with_capacity(KEY_BUFFER_CAPACITY),
@@ -107,6 +108,76 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
             rescheduler: RescheduleChecker::new(),
             _phantom: PhantomData,
         }
+    }
+
+    fn begin_interval(&mut self, range: IntervalRange) -> Result<(), StorageError> {
+        if self.is_scanned_range_aware {
+            self.update_scanned_range_from_new_range(&range);
+        }
+        self.scanned_rows_per_range.push(0);
+        self.storage.begin_scan(
+            self.scan_backward_in_range,
+            self.is_key_only,
+            self.load_commit_ts,
+            range,
+        )
+    }
+
+    /// Skip scans use ordered, non-overlapping intervals, including for
+    /// point-shaped requests. Each interval bounds the underlying MVCC seek.
+    pub fn enable_skip_scan(&mut self) {
+        self.skip_scan = true;
+        self.is_scanned_range_aware = true;
+    }
+
+    /// Consume the rest of a prefix before publishing a continuation. Even
+    /// fully covered intervals must be opened to check their locks. Gaps
+    /// between intervals are outside the request and must never be read.
+    pub async fn skip_prefix(&mut self, prefix: &[u8]) -> Result<(), StorageError> {
+        debug_assert!(self.skip_scan);
+        let backward = self.scan_backward_in_range;
+        let mut boundary = std::mem::take(&mut self.working_range_end_key);
+        boundary.clear();
+        boundary.extend_from_slice(prefix);
+        if !backward {
+            boundary = next_prefix_of(boundary);
+        }
+        if boundary.is_empty() {
+            return Err(StorageError(anyhow::anyhow!("Invalid skip scan prefix")));
+        }
+        loop {
+            let (end, exhausted) = if backward {
+                let end = &self.current_range.lower_inclusive;
+                (end, boundary <= *end)
+            } else {
+                let end = &self.current_range.upper_exclusive;
+                (end, boundary >= *end)
+            };
+            let target = if exhausted { end } else { &boundary };
+            while !self.storage.advance_scan(target)? {
+                self.rescheduler.check_reschedule(true).await;
+            }
+            if !exhausted {
+                break;
+            }
+            self.ranges_iter.notify_drained();
+            let overlaps = match self.ranges_iter.peek_next_range() {
+                Some(Range::Interval(next)) if backward => next.upper_exclusive > boundary,
+                Some(Range::Interval(next)) => next.lower_inclusive < boundary,
+                _ => false,
+            };
+            if !overlaps {
+                boundary.clone_from(end);
+                break;
+            }
+            self.rescheduler.check_reschedule(true).await;
+            let IterStatus::NewRange(Range::Interval(next)) = self.ranges_iter.next() else {
+                unreachable!()
+            };
+            self.begin_interval(next)?;
+        }
+        self.working_range_end_key = boundary;
+        Ok(())
     }
 
     /// Fetches next row.
@@ -137,16 +208,7 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
                         .get_entry(self.is_key_only, self.load_commit_ts, r)?
                 }
                 IterStatus::NewRange(Range::Interval(r)) => {
-                    if self.is_scanned_range_aware {
-                        self.update_scanned_range_from_new_range(&r);
-                    }
-                    self.scanned_rows_per_range.push(0);
-                    self.storage.begin_scan(
-                        self.scan_backward_in_range,
-                        self.is_key_only,
-                        self.load_commit_ts,
-                        r,
-                    )?;
+                    self.begin_interval(r)?;
                     self.storage.scan_next_entry()?
                 }
                 IterStatus::Continue => {
@@ -260,8 +322,11 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
     fn update_scanned_range_from_new_range(&mut self, range: &IntervalRange) {
         assert!(self.is_scanned_range_aware);
 
-        // Only update current_range for the first and the last range.
-        if self.current_range.lower_inclusive.is_empty() || self.ranges_iter.is_drained() {
+        // Skip scans clamp every seek to the current interval.
+        if self.skip_scan
+            || self.current_range.lower_inclusive.is_empty()
+            || self.ranges_iter.is_drained()
+        {
             self.current_range.lower_inclusive.clear();
             self.current_range.upper_exclusive.clear();
             self.current_range

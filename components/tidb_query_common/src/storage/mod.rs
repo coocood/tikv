@@ -44,6 +44,10 @@ pub trait Storage: Send {
 
     fn scan_next_entry(&mut self) -> Result<Option<OwnedKvPairEntry>>;
 
+    /// Advance within the open interval to a raw key, inclusive forward and
+    /// exclusive backward. Retry with the same boundary on Ok(false).
+    fn advance_scan(&mut self, boundary: &[u8]) -> Result<bool>;
+
     #[inline]
     fn scan_next(&mut self) -> Result<Option<OwnedKvPair>> {
         Ok(self.scan_next_entry()?.map(|entry| entry.into()))
@@ -90,6 +94,10 @@ impl<T: Storage + ?Sized> Storage for Box<T> {
         range: IntervalRange,
     ) -> Result<()> {
         (**self).begin_scan(is_backward_scan, is_key_only, load_commit_ts, range)
+    }
+
+    fn advance_scan(&mut self, boundary: &[u8]) -> Result<bool> {
+        (**self).advance_scan(boundary)
     }
 
     fn scan_next_entry(&mut self) -> Result<Option<OwnedKvPairEntry>> {

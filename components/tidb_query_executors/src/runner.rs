@@ -314,6 +314,15 @@ fn can_resume_by_scanned_range_only(exec_descriptors: &[tipb::Executor]) -> bool
     })
 }
 
+/// Also used before the endpoint can short-circuit a request on a cache hit.
+pub fn dag_uses_skip_scan(executors: &[tipb::Executor]) -> bool {
+    executors.iter().any(|ed| match ed.get_tp() {
+        ExecType::TypeTableScan => ed.get_tbl_scan().has_skip_scan(),
+        ExecType::TypeIndexScan => ed.get_idx_scan().has_skip_scan(),
+        _ => false,
+    })
+}
+
 #[allow(clippy::explicit_counter_loop)]
 pub fn build_executors<S: Storage + 'static, F: KvFormat>(
     executor_descriptors: Vec<tipb::Executor>,
@@ -324,6 +333,29 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
     config: Arc<EvalConfig>,
     is_scanned_range_aware: bool,
 ) -> Result<Box<dyn BatchExecutor<StorageStats = S::Statistics>>> {
+    if dag_uses_skip_scan(&executor_descriptors) {
+        // TiDB checks aggregate eligibility and key order. Reject filters
+        // here too: a rejected representative cannot recover skipped rows.
+        let input = match executor_descriptors.split_last() {
+            Some((root, input))
+                if root.get_tp() == ExecType::TypeStreamAgg
+                    && !root.get_aggregation().get_group_by().is_empty() =>
+            {
+                input
+            }
+            _ => &executor_descriptors[..],
+        };
+        if !can_resume_by_scanned_range_only(input)
+            || input
+                .iter()
+                .any(|ed| ed.get_tp() == ExecType::TypeSelection)
+            || !intermediate_output_descriptors.is_empty()
+        {
+            return Err(other_err!(
+                "Skip scan requires a scan with optional Projection or terminal StreamAgg"
+            ));
+        }
+    }
     let executors_len = executor_descriptors.len();
     let mut executor_descriptors = executor_descriptors.into_iter();
     let mut first_ed = executor_descriptors
@@ -346,7 +378,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
             let primary_prefix_column_ids = descriptor.take_primary_prefix_column_ids();
 
             Box::new(
-                BatchTableScanExecutor::<_, F>::new(
+                BatchTableScanExecutor::<_, F>::new_with_skip_scan(
                     storage,
                     config.clone(),
                     columns_info,
@@ -355,6 +387,9 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
                     descriptor.get_desc(),
                     is_scanned_range_aware,
                     primary_prefix_column_ids,
+                    descriptor
+                        .has_skip_scan()
+                        .then(|| descriptor.get_skip_scan()),
                 )?
                 .collect_summary(summary_slot_index),
             )
@@ -377,7 +412,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
                 )?;
 
             Box::new(
-                BatchIndexScanExecutor::<_, F>::new(
+                BatchIndexScanExecutor::<_, F>::new_with_skip_scan(
                     storage,
                     config.clone(),
                     columns_info,
@@ -387,6 +422,9 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
                     descriptor.get_unique(),
                     is_scanned_range_aware,
                     fill_extra_common_handles,
+                    descriptor
+                        .has_skip_scan()
+                        .then(|| descriptor.get_skip_scan()),
                 )?
                 .collect_summary(summary_slot_index),
             )
@@ -1512,6 +1550,241 @@ mod tests {
         dag.set_output_offsets(vec![0]);
         dag.set_encode_type(EncodeType::TypeChunk);
         build_runner_for_test(dag).unwrap()
+    }
+
+    #[test]
+    fn test_skip_scan_validation() {
+        fn assert_rejected(executors: Vec<Executor>, reason: &str) {
+            let mut dag = DagRequest::default();
+            dag.set_executors(executors.into());
+            let err = build_runner_for_test(dag).err().expect("invalid skip scan");
+            assert!(err.to_string().contains(reason), "{err}");
+        }
+
+        let column = column_with_type(1, FieldTypeTp::LongLong);
+        let mut scan = index_scan_descriptor(1, 2, vec![column.clone()]);
+        for count in [0, 2] {
+            scan.mut_idx_scan()
+                .mut_skip_scan()
+                .set_prefix_column_count(count);
+            assert_rejected(vec![scan.clone()], "prefix column count");
+        }
+        scan.mut_idx_scan()
+            .mut_skip_scan()
+            .set_prefix_column_count(1);
+        assert_rejected(
+            vec![
+                scan,
+                selection_descriptor(vec![ExprDefBuilder::constant_int(1).build()]),
+            ],
+            "Skip scan",
+        );
+        let mut table = table_scan_descriptor(1, vec![column]);
+        table
+            .mut_tbl_scan()
+            .mut_skip_scan()
+            .set_prefix_column_count(1);
+        assert_rejected(vec![table.clone()], "prefix column count");
+        table.mut_tbl_scan().set_primary_column_ids(vec![1]);
+        table.mut_tbl_scan().set_primary_prefix_column_ids(vec![1]);
+        assert_rejected(vec![table], "full grouping columns");
+    }
+
+    #[test]
+    fn test_skip_scan_matches_full_scan() {
+        use rand::{Rng, SeedableRng, rngs::StdRng};
+        use tidb_query_datatype::codec::table::encode_index_seek_key;
+
+        let mut ctx = EvalContext::default();
+        let mut rng = StdRng::seed_from_u64(7159);
+        let mut rows = vec![];
+        // Include NULL grouping keys, all-NULL suffixes and prefixes ending
+        // in 0xff. The fourth column distinguishes equal suffix values.
+        for i in 0..4096 {
+            let g = rng.gen_range(0..16);
+            let h = rng.gen_range(-10..10);
+            let cols = [
+                if g == 0 { Datum::Null } else { Datum::I64(g) },
+                Datum::I64(h),
+                if h == 0 || rng.gen_bool(0.4) {
+                    Datum::Null
+                } else {
+                    Datum::I64(rng.gen_range(-100..100))
+                },
+                Datum::I64(i),
+            ];
+            rows.push((
+                encode_index_seek_key(1, 2, &datum::encode_key(&mut ctx, &cols).unwrap()),
+                vec![],
+            ));
+        }
+        let storage = FixtureStorage::from(rows);
+        let mut range = super::KeyRange::default();
+        range.set_start(encode_index_seek_key(1, 2, &[]));
+        range.set_end(encode_index_seek_key(1, 3, &[]));
+        for (desc, func) in [
+            (false, Some(ExprType::Min)),
+            (true, Some(ExprType::Max)),
+            (false, None),
+        ] {
+            let run = |skip| {
+                let mut scan = index_scan_descriptor(
+                    1,
+                    2,
+                    (1..=4)
+                        .map(|i| column_with_type(i, FieldTypeTp::LongLong))
+                        .collect(),
+                );
+                scan.mut_idx_scan().set_desc(desc);
+                if skip {
+                    scan.mut_idx_scan()
+                        .mut_skip_scan()
+                        .set_prefix_column_count(2);
+                }
+                let mut agg = Executor::default();
+                agg.set_tp(ExecType::TypeStreamAgg);
+                for i in 0..2 {
+                    agg.mut_aggregation()
+                        .mut_group_by()
+                        .push(ExprDefBuilder::column_ref(i, FieldTypeTp::LongLong).build());
+                }
+                if let Some(tp) = func {
+                    agg.mut_aggregation().mut_agg_func().push(
+                        ExprDefBuilder::aggr_func(tp, FieldTypeTp::LongLong)
+                            .push_child(ExprDefBuilder::column_ref(2, FieldTypeTp::LongLong))
+                            .build(),
+                    );
+                }
+                let mut dag = DagRequest::default();
+                dag.set_executors(vec![scan, agg].into());
+                dag.set_output_offsets(if func.is_some() {
+                    vec![0, 1, 2]
+                } else {
+                    vec![0, 1]
+                });
+                dag.set_encode_type(EncodeType::TypeDefault);
+                let mut runner = BatchExecutorsRunner::from_request::<_, ApiV1>(
+                    dag,
+                    vec![range.clone()],
+                    storage.clone(),
+                    StubAccessor::none(),
+                    Deadline::from_now(Duration::from_secs(10)),
+                    1024,
+                    false,
+                    None,
+                    None,
+                    None,
+                    Arc::new(QuotaLimiter::default()),
+                )
+                .unwrap();
+                let (response, range) = block_on(runner.handle_request()).unwrap();
+                assert!(range.is_none());
+                let rows: Vec<_> = response
+                    .get_chunks()
+                    .iter()
+                    .flat_map(|chunk| datum::decode(&mut chunk.get_rows_data()).unwrap())
+                    .collect();
+                assert!(!rows.is_empty());
+                rows
+            };
+            assert_eq!(run(true), run(false));
+        }
+    }
+
+    #[test]
+    fn test_skip_scan_with_stream_aggregation_returns_grouped_max_across_pages() {
+        use tidb_query_datatype::codec::table::encode_index_seek_key;
+
+        let mut scan = index_scan_descriptor(
+            1,
+            2,
+            vec![
+                column_with_type(1, FieldTypeTp::LongLong),
+                column_with_type(2, FieldTypeTp::LongLong),
+            ],
+        );
+        scan.mut_idx_scan().set_desc(true);
+        scan.mut_idx_scan()
+            .mut_skip_scan()
+            .set_prefix_column_count(1);
+        let mut agg = Executor::default();
+        agg.set_tp(ExecType::TypeStreamAgg);
+        agg.mut_aggregation()
+            .mut_group_by()
+            .push(ExprDefBuilder::column_ref(0, FieldTypeTp::LongLong).build());
+        agg.mut_aggregation().mut_agg_func().push(
+            ExprDefBuilder::aggr_func(ExprType::Max, FieldTypeTp::LongLong)
+                .push_child(ExprDefBuilder::column_ref(1, FieldTypeTp::LongLong))
+                .build(),
+        );
+
+        let mut dag = DagRequest::default();
+        dag.set_executors(vec![scan, agg].into());
+        dag.set_output_offsets(vec![1, 0]);
+        dag.set_encode_type(EncodeType::TypeDefault);
+
+        // Keep rejecting operators that can truncate or buffer scan output
+        // outside the terminal partial aggregation.
+        let mut with_limit = dag.clone();
+        with_limit.mut_executors().push(limit_descriptor(1));
+        let error = build_runner_for_test(with_limit)
+            .err()
+            .expect("Limit above StreamAgg");
+        assert!(error.to_string().contains("terminal StreamAgg"));
+
+        let mut ctx = EvalContext::default();
+        let mut key = |columns: &[Datum]| {
+            encode_index_seek_key(1, 2, &datum::encode_key(&mut ctx, columns).unwrap())
+        };
+        let group_count = BATCH_MAX_SIZE as i64 + 2;
+        let mut rows = Vec::new();
+        for group in 0..group_count {
+            for value in [10, 20] {
+                rows.push((key(&[Datum::I64(group), Datum::I64(value)]), vec![]));
+            }
+        }
+
+        let mut range = super::KeyRange::default();
+        range.set_start(key(&[Datum::I64(0)]));
+        range.set_end(key(&[Datum::I64(group_count)]));
+        let first_page_boundary = key(&[Datum::I64(2)]);
+        for groups in [2..group_count, 0..2] {
+            let mut runner = BatchExecutorsRunner::from_request::<_, ApiV1>(
+                dag.clone(),
+                vec![range.clone()],
+                FixtureStorage::from(rows.clone()),
+                StubAccessor::none(),
+                Deadline::from_now(Duration::from_secs(10)),
+                1024,
+                false,
+                Some(BATCH_MAX_SIZE as u64),
+                None,
+                Some(1),
+                Arc::new(QuotaLimiter::default()),
+            )
+            .unwrap();
+            assert_eq!(runner.paging_size_bytes, None);
+            let (response, continuation) = block_on(runner.handle_request()).unwrap();
+            assert_eq!(response.get_output_counts(), &[groups.end - groups.start]);
+            if groups.start == 2 {
+                let scanned = continuation.expect("row paging");
+                assert_eq!(scanned.upper_exclusive, range.get_end());
+                assert_eq!(scanned.lower_inclusive, first_page_boundary);
+                range.set_end(scanned.lower_inclusive);
+            } else {
+                assert!(continuation.is_none());
+            }
+            let actual: Vec<_> = response
+                .get_chunks()
+                .iter()
+                .flat_map(|chunk| datum::decode(&mut chunk.get_rows_data()).unwrap())
+                .collect();
+            let expected: Vec<_> = groups
+                .rev()
+                .flat_map(|group| [Datum::I64(group), Datum::I64(20)])
+                .collect();
+            assert_eq!(actual, expected);
+        }
     }
 
     #[test]

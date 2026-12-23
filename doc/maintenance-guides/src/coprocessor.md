@@ -176,6 +176,29 @@ collection and finalization are in `src/coprocessor/batch.rs`.
   `ndv_rate` or a rate of one keeps the full-input path and omits
   `ndv_sample_count`.
 
+### Ordered prefix skip scans
+
+- TiDB sets `skip_scan.prefix_column_count` on a covering IndexScan or a
+  common-handle TableScan after checking key order and aggregate eligibility.
+  TiDB merges representatives or partial StreamAgg results across tasks.
+  The runner allows projections and a terminal grouped StreamAgg. A filter
+  could discard the only representative of a qualifying group.
+- `components/tidb_query_executors/src/util/scan_executor.rs` splits the
+  physical key in index or primary-key order. For forward MIN, the first
+  NULL skips only the NULL subgroup. The first non-NULL skips the rest.
+  Backward MAX consumes the whole prefix from the first visible row.
+- `components/tidb_query_common/src/storage/scanner.rs` retains the API V2
+  keyspace on the continuation and checks the skipped part of each requested
+  interval through `dag/storage_impl.rs` before publishing it. The memory
+  lock check still covers the original request. Counts and scan-byte
+  budgets track returned KV entries. Cursor operations include probes,
+  seeks and skipped lock checks.
+- Row paging uses the existing StreamAgg paging drain. Scan-byte paging
+  requires a stateless pipeline. Skip scans bypass both endpoint cache
+  matching and result caching because seeks can miss newer versions.
+  Compare processed versions and total versions in `test_select.rs` and
+  use the `skip_scan` group in the `coprocessor_executors` benchmark.
+
 ## Start Here
 
 - `src/coprocessor/mod.rs`

@@ -281,6 +281,12 @@ impl<E: Engine> Endpoint<E> {
             REQ_TYPE_DAG => {
                 let mut dag = DagRequest::default();
                 box_try!(dag.merge_from(&mut input));
+                // A skip scan cannot establish cache validity across read
+                // timestamps. Bypass matching versions before handler creation.
+                let cache_match_version = cache_match_version.filter(|_| {
+                    !tidb_query_executors::runner::dag_uses_skip_scan(dag.get_executors())
+                });
+                let cache_enabled = cache_match_version.is_some();
                 let mut table_scan = false;
                 let mut is_desc_scan = false;
                 if let Some(scan) = dag.get_executors().iter().next() {
@@ -330,7 +336,7 @@ impl<E: Engine> Endpoint<E> {
                         !req_ctx.context.get_not_fill_cache(),
                         req_ctx.bypass_locks.clone(),
                         req_ctx.access_locks.clone(),
-                        req.get_is_cache_enabled(),
+                        cache_enabled,
                     );
                     let paging_size = match req.get_paging_size() {
                         0 => None,
@@ -360,7 +366,7 @@ impl<E: Engine> Endpoint<E> {
                         req_ctx.deadline,
                         batch_row_limit,
                         is_streaming,
-                        req.get_is_cache_enabled(),
+                        cache_enabled,
                         paging_size,
                         max_keys_read,
                         paging_size_bytes,

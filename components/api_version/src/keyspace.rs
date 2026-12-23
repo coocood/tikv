@@ -7,8 +7,12 @@ use super::*;
 
 const KEYSPACE_PREFIX_LEN: usize = 4;
 
-pub trait KvPairEntry {
+pub trait KvPairEntry: Send {
     fn key(&self) -> &[u8];
+    /// Key in the same keyspace as the scan bounds, before MVCC encoding.
+    fn full_key(&self) -> &[u8] {
+        self.key()
+    }
     fn value(&self) -> &[u8];
     fn commit_ts(&self) -> Option<TimeStamp>;
     fn kv(&self) -> (&[u8], &[u8]) {
@@ -93,6 +97,10 @@ pub struct KeyspaceKv {
 }
 
 impl KvPairEntry for KeyspaceKv {
+    fn full_key(&self) -> &[u8] {
+        &self.k
+    }
+
     fn key(&self) -> &[u8] {
         &self.k[KEYSPACE_PREFIX_LEN..]
     }

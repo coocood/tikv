@@ -12,7 +12,10 @@ use tidb_query_common::{
         scanner::{RangesScanner, RangesScannerOptions},
     },
 };
-use tidb_query_datatype::{codec::batch::LazyBatchColumnVec, expr::EvalContext};
+use tidb_query_datatype::{
+    codec::{batch::LazyBatchColumnVec, datum},
+    expr::EvalContext,
+};
 use tipb::{ColumnInfo, FieldType};
 use txn_types::TimeStamp;
 
@@ -53,6 +56,7 @@ pub struct ScanExecutor<S: Storage, I: ScanExecutorImpl, F: KvFormat> {
 
     /// The scanner that scans over ranges.
     scanner: RangesScanner<S, F>,
+    skip_scan: Option<SkipScan>,
 
     /// A flag indicating whether this executor is ended. When table is drained
     /// or there was an error scanning the table, this flag will be set to
@@ -73,6 +77,50 @@ struct RowSampler {
     rng: StdRng,
 }
 
+/// Physical key layout of an ordered index or common-handle skip scan.
+pub struct SkipScan {
+    key_offset: usize,
+    prefix_columns: usize,
+    split_null: bool,
+}
+
+impl SkipScan {
+    pub fn new(
+        descriptor: &tipb::SkipScan,
+        key_offset: usize,
+        key_columns: usize,
+        split_null: bool,
+    ) -> Result<Self> {
+        let prefix_columns = descriptor.get_prefix_column_count() as usize;
+        if prefix_columns == 0 || prefix_columns > key_columns {
+            return Err(other_err!(
+                "Skip scan prefix column count {} must be in 1..={}",
+                prefix_columns,
+                key_columns
+            ));
+        }
+        Ok(Self {
+            key_offset,
+            prefix_columns,
+            split_null: split_null && prefix_columns < key_columns,
+        })
+    }
+
+    fn prefix<'a>(&self, row: &'a impl KvPairEntry) -> Result<&'a [u8]> {
+        let mut rest = row
+            .key()
+            .get(self.key_offset..)
+            .ok_or_else(|| other_err!("Skip scan key is shorter than its header"))?;
+        datum::skip_n(&mut rest, self.prefix_columns)?;
+        // MIN ignores NULLs. Keep the first NULL for an all-NULL group,
+        // then visit the first non-NULL if one exists. Backward MAX sees
+        // the largest non-NULL first. Common handles have no NULL columns.
+        let null = self.split_null && rest.first() == Some(&datum::NIL_FLAG);
+        let key = row.full_key();
+        Ok(&key[..key.len() - rest.len() + usize::from(null)])
+    }
+}
+
 pub struct ScanExecutorOptions<S, I> {
     pub executor_name: ExecutorName,
     pub imp: I,
@@ -83,6 +131,7 @@ pub struct ScanExecutorOptions<S, I> {
     pub accept_point_range: bool,
     pub is_scanned_range_aware: bool,
     pub load_commit_ts: bool,
+    pub skip_scan: Option<SkipScan>,
 }
 
 impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
@@ -97,36 +146,53 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
             accept_point_range,
             is_scanned_range_aware,
             load_commit_ts,
+            skip_scan,
         }: ScanExecutorOptions<S, I>,
     ) -> Result<Self> {
         tidb_query_datatype::codec::table::check_table_ranges::<F>(&key_ranges)?;
+        if skip_scan.is_some()
+            && key_ranges
+                .windows(2)
+                .any(|pair| pair[0].get_end() > pair[1].get_start())
+        {
+            return Err(other_err!("Skip scan requires sorted, disjoint ranges"));
+        }
         if is_backward {
             key_ranges.reverse();
+        }
+        let mut scanner = RangesScanner::new(RangesScannerOptions {
+            storage,
+            ranges: key_ranges
+                .into_iter()
+                .map(|r| Range::from_pb_range(r, accept_point_range && skip_scan.is_none()))
+                .collect(),
+            scan_backward_in_range: is_backward,
+            is_key_only,
+            is_scanned_range_aware,
+            load_commit_ts,
+        });
+        if skip_scan.is_some() {
+            scanner.enable_skip_scan();
         }
         Ok(Self {
             executor_name,
             imp,
-            scanner: RangesScanner::new(RangesScannerOptions {
-                storage,
-                ranges: key_ranges
-                    .into_iter()
-                    .map(|r| Range::from_pb_range(r, accept_point_range))
-                    .collect(),
-                scan_backward_in_range: is_backward,
-                is_key_only,
-                is_scanned_range_aware,
-                load_commit_ts,
-            }),
+            scanner,
+            skip_scan,
             is_ended: false,
             row_sampler: None,
         })
     }
 
-    pub fn sample_rows(&mut self, keep_rate: f64) {
+    pub fn sample_rows(&mut self, keep_rate: f64) -> Result<()> {
+        if self.skip_scan.is_some() {
+            return Err(other_err!("Skip scan is incompatible with row sampling"));
+        }
         self.row_sampler = Some(RowSampler {
             keep_rate,
             rng: StdRng::from_entropy(),
         });
+        Ok(())
     }
 
     /// Fills a column vector and returns whether or not all ranges are drained.
@@ -142,7 +208,11 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
 
         let mut scanned_kv_bytes: u64 = 0;
         for i in 0..scan_rows {
-            let some_row = match self.scanner.next_opt(i == scan_rows - 1).await {
+            let some_row = match self
+                .scanner
+                .next_opt(i == scan_rows - 1 && self.skip_scan.is_none())
+                .await
+            {
                 Ok(r) => r,
                 Err(e) => {
                     // Persist partial work already done in this batch before propagating errors.
@@ -158,6 +228,16 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
                 let (key, value) = row.kv();
                 scanned_kv_bytes =
                     scanned_kv_bytes.saturating_add((key.len() + value.len()) as u64);
+                if let Some(skip) = &self.skip_scan {
+                    let result = match skip.prefix(&row) {
+                        Ok(prefix) => self.scanner.skip_prefix(prefix).await.map_err(Into::into),
+                        Err(err) => Err(err),
+                    };
+                    if let Err(err) = result {
+                        record_executor_work(self.executor_name, scanned_kv_bytes);
+                        return Err(err);
+                    }
+                }
                 if let Some(sampler) = &mut self.row_sampler {
                     if sampler.rng.gen_range(0.0..1.0) >= sampler.keep_rate {
                         continue;
@@ -316,6 +396,7 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> BatchExecutor for ScanExecuto
 
     #[inline]
     fn can_be_cached(&self) -> bool {
-        self.scanner.can_be_cached()
+        // The result cache omits read ts, and a seek can miss newer writes.
+        self.skip_scan.is_none() && self.scanner.can_be_cached()
     }
 }

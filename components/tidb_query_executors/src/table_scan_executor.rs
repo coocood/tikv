@@ -47,7 +47,7 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
     /// Keeps each visible row with probability `keep_rate`, after MVCC
     /// visibility is resolved and before column vectors are filled. The
     /// scanner still counts every visible row.
-    pub fn sample_rows(&mut self, keep_rate: f64) {
+    pub fn sample_rows(&mut self, keep_rate: f64) -> Result<()> {
         self.0.sample_rows(keep_rate)
     }
 
@@ -62,6 +62,48 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
         is_scanned_range_aware: bool,
         primary_prefix_column_ids: Vec<i64>,
     ) -> Result<Self> {
+        Self::new_with_skip_scan(
+            storage,
+            config,
+            columns_info,
+            key_ranges,
+            primary_column_ids,
+            is_backward,
+            is_scanned_range_aware,
+            primary_prefix_column_ids,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_skip_scan(
+        storage: S,
+        config: Arc<EvalConfig>,
+        columns_info: Vec<ColumnInfo>,
+        key_ranges: Vec<KeyRange>,
+        primary_column_ids: Vec<i64>,
+        is_backward: bool,
+        is_scanned_range_aware: bool,
+        primary_prefix_column_ids: Vec<i64>,
+        skip_scan: Option<&tipb::SkipScan>,
+    ) -> Result<Self> {
+        let skip_scan = skip_scan
+            .map(|descriptor| {
+                let skip = SkipScan::new(
+                    descriptor,
+                    table::PREFIX_LEN,
+                    primary_column_ids.len(),
+                    false,
+                )?;
+                if primary_column_ids[..descriptor.get_prefix_column_count() as usize]
+                    .iter()
+                    .any(|id| primary_prefix_column_ids.contains(id))
+                {
+                    return Err(other_err!("Skip scan requires full grouping columns"));
+                }
+                Ok(skip)
+            })
+            .transpose()?;
         let is_column_filled = vec![false; columns_info.len()];
         let mut is_key_only = true;
         let mut handle_indices = HandleIndicesVec::new();
@@ -111,6 +153,7 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
             is_column_filled,
         };
         let wrapper = ScanExecutor::new(ScanExecutorOptions {
+            skip_scan,
             executor_name: ExecutorName::batch_table_scan,
             imp,
             storage,
@@ -748,6 +791,55 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_skip_scan_over_common_handle_uses_primary_key_order() {
+        let columns = [2, 1].map(|id| {
+            let mut column = ColumnInfo::default();
+            column.set_column_id(id);
+            column.as_mut_accessor().set_tp(FieldTypeTp::LongLong);
+            column
+        });
+        let mut descriptor = tipb::SkipScan::default();
+        descriptor.set_prefix_column_count(1);
+
+        let mut ctx = EvalContext::default();
+        let rows = [[1, 10], [1, 20], [2, 30]].map(|[a, b]| {
+            let handle = datum::encode_key(&mut ctx, &[Datum::I64(a), Datum::I64(b)]).unwrap();
+            (table::encode_common_handle(42, &handle), vec![])
+        });
+        let mut range = KeyRange::default();
+        range.set_start(table::encode_common_handle(42, &[]));
+        range.set_end(table::encode_common_handle(43, &[]));
+        let mut executor = BatchTableScanExecutor::<_, ApiV1>::new_with_skip_scan(
+            FixtureStorage::from(rows.to_vec()),
+            Arc::new(EvalConfig::default()),
+            columns.to_vec(),
+            vec![range],
+            vec![1, 2],
+            true,
+            true,
+            vec![],
+            Some(&descriptor),
+        )
+        .unwrap();
+        executor.sample_rows(0.5).unwrap_err();
+        let mut batch = block_on(executor.next_batch(3));
+        assert_eq!(batch.is_drained.unwrap(), BatchExecIsDrain::Drain);
+        for column in &mut batch.physical_columns[..2] {
+            column
+                .ensure_all_decoded_for_test(&mut ctx, &FieldTypeTp::LongLong.into())
+                .unwrap();
+        }
+        assert_eq!(
+            batch.physical_columns[0].decoded().to_int_vec(),
+            &[Some(30), Some(20)]
+        );
+        assert_eq!(
+            batch.physical_columns[1].decoded().to_int_vec(),
+            &[Some(2), Some(1)]
+        );
+    }
+
     /// test basic `tablescan` with ranges,
     /// `col_idxs`: idxs of columns used in scan.
     /// `batch_expect_rows`: `expect_rows` used in `next_batch`.
@@ -853,7 +945,7 @@ mod tests {
                 vec![],
             )
             .unwrap();
-            executor.sample_rows(u8::from(selected) as f64);
+            executor.sample_rows(u8::from(selected) as f64).unwrap();
             let mut count = 0;
             loop {
                 let scanned_rows = executor.peek_scanned_rows_sum();

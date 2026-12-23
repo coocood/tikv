@@ -303,6 +303,10 @@ impl Storage for MockStorage {
         unimplemented!()
     }
 
+    fn advance_scan(&mut self, _boundary: &[u8]) -> StorageResult<bool> {
+        unimplemented!()
+    }
+
     fn scan_next_entry(&mut self) -> StorageResult<Option<OwnedKvPairEntry>> {
         unimplemented!()
     }

@@ -60,6 +60,10 @@ impl RangesIterator {
         }
     }
 
+    pub(super) fn peek_next_range(&self) -> Option<&Range> {
+        self.iter.as_slice().first()
+    }
+
     /// Notifies that current range is drained.
     #[inline]
     pub fn notify_drained(&mut self) {

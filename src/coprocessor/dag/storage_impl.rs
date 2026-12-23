@@ -77,6 +77,15 @@ impl<S: Store> Storage for TikvStorage<S> {
         Ok(())
     }
 
+    fn advance_scan(&mut self, boundary: &[u8]) -> QeResult<bool> {
+        Ok(self
+            .scanner
+            .as_mut()
+            .unwrap()
+            .advance_to(&Key::from_raw(boundary))
+            .map_err(Error::from)?)
+    }
+
     fn scan_next_entry(&mut self) -> QeResult<Option<OwnedKvPairEntry>> {
         // Unwrap is fine because we must have called `reset_range` before calling
         // `scan_next`.

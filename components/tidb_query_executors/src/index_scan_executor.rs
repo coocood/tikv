@@ -59,6 +59,33 @@ impl<S: Storage, F: KvFormat> BatchIndexScanExecutor<S, F> {
         is_scanned_range_aware: bool,
         is_fill_extra_common_handle_key: bool,
     ) -> Result<Self> {
+        Self::new_with_skip_scan(
+            storage,
+            config,
+            columns_info,
+            key_ranges,
+            primary_column_ids_len,
+            is_backward,
+            unique,
+            is_scanned_range_aware,
+            is_fill_extra_common_handle_key,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_skip_scan(
+        storage: S,
+        config: Arc<EvalConfig>,
+        columns_info: Vec<ColumnInfo>,
+        key_ranges: Vec<KeyRange>,
+        primary_column_ids_len: usize,
+        is_backward: bool,
+        unique: bool,
+        is_scanned_range_aware: bool,
+        is_fill_extra_common_handle_key: bool,
+        skip_scan: Option<&tipb::SkipScan>,
+    ) -> Result<Self> {
         // Note 1: `unique = true` doesn't completely mean that it is a unique index
         // scan. Instead it just means that we can use point-get for this index.
         // In the following scenarios `unique` will be `false`:
@@ -91,12 +118,16 @@ impl<S: Storage, F: KvFormat> BatchIndexScanExecutor<S, F> {
             (ci.get_column_id() == table::EXTRA_PHYSICAL_TABLE_ID_COL_ID) as usize
         });
         let pid_column_cnt = columns_info
-            .get(columns_info.len() - 1 - physical_table_id_column_cnt)
+            .iter()
+            .rev()
+            .nth(physical_table_id_column_cnt)
             .map_or(0, |ci| {
                 (ci.get_column_id() == table::EXTRA_PARTITION_ID_COL_ID) as usize
             });
         let is_int_handle = columns_info
-            .get(columns_info.len() - 1 - pid_column_cnt - physical_table_id_column_cnt)
+            .iter()
+            .rev()
+            .nth(pid_column_cnt + physical_table_id_column_cnt)
             .is_some_and(|ci| ci.get_pk_handle());
         let is_common_handle = primary_column_ids_len > 0;
         let (decode_handle_strategy, handle_column_cnt) = match (is_int_handle, is_common_handle) {
@@ -137,6 +168,16 @@ impl<S: Storage, F: KvFormat> BatchIndexScanExecutor<S, F> {
             .map(|ci| ci.get_column_id())
             .collect();
 
+        let skip_scan = skip_scan
+            .map(|descriptor| {
+                SkipScan::new(
+                    descriptor,
+                    table::PREFIX_LEN + table::ID_LEN,
+                    columns_id_without_handle.len(),
+                    !is_backward,
+                )
+            })
+            .transpose()?;
         let imp = IndexScanExecutorImpl {
             context: EvalContext::new(config),
             schema,
@@ -149,6 +190,7 @@ impl<S: Storage, F: KvFormat> BatchIndexScanExecutor<S, F> {
             fill_extra_common_handle_key: is_fill_extra_common_handle_key,
         };
         let wrapper = ScanExecutor::new(ScanExecutorOptions {
+            skip_scan,
             executor_name: ExecutorName::batch_index_scan,
             imp,
             storage,
@@ -1086,6 +1128,121 @@ mod tests {
     use tipb::ColumnInfo;
 
     use super::*;
+
+    #[test]
+    fn test_skip_scan_resumes_across_ranges_without_repeating_a_prefix() {
+        use api_version::ApiV2;
+
+        let mut ctx = EvalContext::default();
+        let keyspace_prefix = b"x\x00\x00\x07".to_vec();
+        let mut key = |datums: &[Datum]| {
+            let encoded = datum::encode_key(&mut ctx, datums).unwrap();
+            let mut key = keyspace_prefix.clone();
+            key.extend_from_slice(&table::encode_index_seek_key(3, 42, &encoded));
+            key
+        };
+        let middle = key(&[Datum::I64(1), Datum::I64(2)]);
+        let second_group = key(&[Datum::I64(2)]);
+        let end = key(&[Datum::I64(3)]);
+        let first = key(&[Datum::I64(1), Datum::Null]);
+        let mut first_end = first.clone();
+        first_end.push(0);
+        let data = [
+            first.clone(),
+            key(&[Datum::I64(1), Datum::I64(1)]),
+            middle.clone(),
+            key(&[Datum::I64(2), Datum::Null]),
+        ];
+        let storage = FixtureStorage::from(Vec::from(data.map(|key| (key, vec![]))));
+        let mut descriptor = tipb::SkipScan::default();
+        descriptor.set_prefix_column_count(1);
+        let columns = [1, 2].map(|id| {
+            let mut column = ColumnInfo::default();
+            column.set_column_id(id);
+            column.as_mut_accessor().set_tp(FieldTypeTp::LongLong);
+            column
+        });
+        let build = |backward, ranges: &[(Vec<u8>, Vec<u8>)]| {
+            BatchIndexScanExecutor::<_, ApiV2>::new_with_skip_scan(
+                storage.clone(),
+                Arc::new(EvalConfig::default()),
+                columns.to_vec(),
+                ranges
+                    .iter()
+                    .map(|(start, end)| {
+                        let mut range = KeyRange::default();
+                        range.set_start(start.clone());
+                        range.set_end(end.clone());
+                        range
+                    })
+                    .collect(),
+                0,
+                backward,
+                true,
+                true,
+                false,
+                Some(&descriptor),
+            )
+        };
+
+        for backward in [false, true] {
+            let overlap = [
+                (first.clone(), second_group.clone()),
+                (middle.clone(), end.clone()),
+            ];
+            let err = build(backward, &overlap).err().expect("overlapping ranges");
+            assert!(err.to_string().contains("sorted, disjoint ranges"));
+            let mut ranges = vec![
+                (first.clone(), first_end.clone()),
+                (first_end.clone(), middle.clone()),
+                (middle.clone(), second_group.clone()),
+                (second_group.clone(), end.clone()),
+            ];
+            let mut actual = vec![];
+            while !ranges.is_empty() {
+                let mut executor = build(backward, &ranges).unwrap();
+                let mut result = block_on(executor.next_batch(1));
+                let drained = result.is_drained.unwrap();
+                if drained == BatchExecIsDrain::Drain {
+                    // After a NULL representative, one more page may be
+                    // needed to discover that the group has no non-NULL row.
+                    assert!(result.logical_rows.is_empty());
+                    break;
+                }
+                assert_eq!(drained, BatchExecIsDrain::Remain);
+                assert_eq!(result.logical_rows, [0]);
+                assert!(!executor.can_be_cached());
+                for column in &mut result.physical_columns[..2] {
+                    column
+                        .ensure_all_decoded_for_test(&mut ctx, &FieldTypeTp::LongLong.into())
+                        .unwrap();
+                }
+                actual.push((
+                    result.physical_columns[0].decoded().to_int_vec()[0],
+                    result.physical_columns[1].decoded().to_int_vec()[0],
+                ));
+
+                let page = executor.take_scanned_range();
+                for (lower, upper) in &mut ranges {
+                    if backward {
+                        if *upper > page.lower_inclusive {
+                            upper.clone_from(&page.lower_inclusive);
+                        }
+                    } else if *lower < page.upper_exclusive {
+                        lower.clone_from(&page.upper_exclusive);
+                    }
+                }
+                ranges.retain(|(lower, upper)| lower < upper);
+                assert!(actual.len() <= 3, "paging must make progress");
+            }
+            let expected = if backward {
+                vec![(Some(2), None), (Some(1), Some(2))]
+            } else {
+                vec![(Some(1), None), (Some(1), Some(1)), (Some(2), None)]
+            };
+            assert_eq!(actual, expected);
+        }
+    }
 
     #[test]
     fn test_basic() {

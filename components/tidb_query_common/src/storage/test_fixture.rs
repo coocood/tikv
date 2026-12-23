@@ -75,6 +75,27 @@ impl super::Storage for FixtureStorage {
         Ok(())
     }
 
+    fn advance_scan(&mut self, boundary: &[u8]) -> Result<bool> {
+        let view = self.data_view_unsafe.as_mut().unwrap();
+        loop {
+            let mut next = view.clone();
+            let item = if self.is_backward_scan {
+                next.next_back()
+            } else {
+                next.next()
+            };
+            let Some((key, value)) = item else { break };
+            if (key.as_slice() < boundary) == self.is_backward_scan {
+                break;
+            }
+            if let Err(error) = value {
+                return Err(error());
+            }
+            *view = next;
+        }
+        Ok(true)
+    }
+
     fn scan_next_entry(&mut self) -> Result<Option<super::OwnedKvPairEntry>> {
         let value = if !self.is_backward_scan {
             // During the call of this function, `data` must be valid and we are only

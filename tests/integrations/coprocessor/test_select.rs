@@ -1059,6 +1059,141 @@ fn test_del_select() {
 }
 
 #[test]
+fn test_skip_scan_paging_and_key_budget() {
+    let product = ProductTable::new();
+    let names: Vec<_> = (0..40).map(|i| format!("group-{i:02}")).collect();
+    let mut data = vec![];
+    for name in &names {
+        for v in 0..32 {
+            data.push((data.len() as i64 + 1, Some(name.as_str()), v));
+        }
+    }
+    let (mut store, endpoint) = init_with_data(&product, &data);
+    // The first physical entry of each group in either direction is a
+    // tombstone. A seek must still run normal MVCC visibility checks.
+    store.begin();
+    for &(id, name, value) in &data {
+        if value == 0 || value == 31 {
+            store.delete_from(&product).execute(
+                id,
+                vec![id.into(), name.map(str::as_bytes).into(), value.into()],
+            );
+        }
+    }
+    store.commit();
+    for desc in [false, true] {
+        let mut select = DagSelect::from_index(&product, &product["name"]);
+        let scan = select.execs[0].mut_idx_scan();
+        scan.set_desc(desc);
+        scan.mut_skip_scan().set_prefix_column_count(1);
+        let mut req = select.output_offsets(Some(vec![0, 1])).build();
+        req.mut_context().set_record_scan_stat(true);
+        req.set_max_keys_read(39);
+        let (resp, sel) = handle_max_keys_read_request(&endpoint, req.clone());
+        assert_max_keys_read_exceeded(&resp, &sel);
+        req.set_max_keys_read(40);
+        req.set_paging_size_bytes(1);
+        let mut rows = vec![];
+        let mut processed = 0;
+        let mut versions = 0;
+        let mut pages = 0;
+        loop {
+            let (resp, mut sel) = handle_max_keys_read_request(&endpoint, req.clone());
+            assert!(!resp.get_can_be_cached());
+            assert!(!sel.has_error());
+            let stats = resp.get_exec_details_v2().get_scan_detail_v2();
+            processed += stats.get_processed_versions();
+            versions += stats.get_total_versions();
+            rows.extend(DagChunkSpliter::new(sel.take_chunks().into(), 2));
+            pages += 1;
+            if !resp.has_range() {
+                break;
+            }
+            let range = &mut req.mut_ranges()[0];
+            if desc {
+                assert!(resp.get_range().get_start() < range.get_end());
+                range.set_end(resp.get_range().get_start().to_vec());
+            } else {
+                assert!(resp.get_range().get_end() > range.get_start());
+                range.set_start(resp.get_range().get_end().to_vec());
+            }
+        }
+        assert!(pages > 1);
+        assert_eq!(processed, 40);
+        assert!(versions < data.len() as u64);
+        let mut expected: Vec<_> = names
+            .iter()
+            .map(|name| {
+                vec![
+                    Datum::Bytes(name.as_bytes().to_vec()),
+                    Datum::I64(if desc { 30 } else { 1 }),
+                ]
+            })
+            .collect();
+        if desc {
+            expected.reverse();
+        }
+        assert_eq!(rows, expected);
+    }
+}
+
+#[test]
+fn test_skip_scan_checks_locks_across_ranges() {
+    use tidb_query_datatype::codec::table::encode_index_seek_key;
+    let product = ProductTable::new();
+    let (mut store, endpoint) = init_with_data(&product, &[(1, Some("a"), 1), (3, Some("a"), 3)]);
+    store.begin();
+    store
+        .insert_into(&product)
+        .set(&product["id"], Datum::I64(2))
+        .set(&product["name"], Datum::Bytes(b"a".to_vec()))
+        .set(&product["count"], Datum::I64(2))
+        .execute();
+
+    let key = |v| {
+        encode_index_seek_key(
+            product.table_id(),
+            product["name"].index,
+            &datum::encode_key(
+                &mut EvalContext::default(),
+                &[Datum::Bytes(b"a".to_vec()), Datum::I64(v)],
+            )
+            .unwrap(),
+        )
+    };
+    for desc in [false, true] {
+        let mut select = DagSelect::from_index(&product, &product["name"]);
+        let scan = select.execs[0].mut_idx_scan();
+        scan.set_desc(desc);
+        scan.mut_skip_scan().set_prefix_column_count(1);
+        let mut req = select.build();
+        // The only lock is in a fully skipped interval between two visible
+        // rows of the same group. It must be checked before returning a page.
+        let mut last = req.get_ranges()[0].clone();
+        let mut middle = last.clone();
+        req.mut_ranges()[0].set_end(key(2));
+        middle.set_start(key(2));
+        middle.set_end(key(3));
+        last.set_start(key(3));
+        req.mut_ranges().push(middle);
+        req.mut_ranges().push(last);
+        req.set_paging_size(1);
+        let resp = handle_request(&endpoint, req.clone());
+        assert!(resp.has_locked(), "{resp:?}");
+        // A gap is outside the request even when it shares the prefix.
+        let mut gap = req.clone();
+        gap.mut_ranges().remove(1);
+        assert_eq!(handle_select(&endpoint, gap).get_output_counts(), &[1, 0]);
+        req.mut_context()
+            .mut_resolved_locks()
+            .push(store.current_ts().into_inner());
+        let result = handle_select(&endpoint, req);
+        // Counts are reported in scan order.
+        assert_eq!(result.get_output_counts(), &[1, 0, 0]);
+    }
+}
+
+#[test]
 fn test_index_group_by() {
     let data = vec![
         (1, Some("name:0"), 2),
@@ -1952,6 +2087,20 @@ fn test_cache() {
 
     assert!(resp3.get_is_cache_hit());
     assert!(resp3.get_data().is_empty());
+
+    // Skip scans must bypass the endpoint's early version match too.
+    let mut skip = DagSelect::from_index(&product, &product["name"]);
+    skip.execs[0]
+        .mut_idx_scan()
+        .mut_skip_scan()
+        .set_prefix_column_count(1);
+    let mut skip_req = skip.build_with(req.get_context().clone(), &[0]);
+    skip_req.set_is_cache_enabled(true);
+    skip_req.set_cache_if_match_version(cache_version);
+    let skip_resp = handle_request(&endpoint, skip_req);
+    assert!(!skip_resp.get_is_cache_hit());
+    assert!(!skip_resp.get_can_be_cached());
+    assert!(!skip_resp.get_data().is_empty(), "{skip_resp:?}");
 
     // Send the request using a non-matching version. The request should be
     // processed.

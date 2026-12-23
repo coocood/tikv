@@ -692,10 +692,80 @@ where
     }
 }
 
+/// Compare identical grouped MIN/MAX plans on RocksDB. Vary the group
+/// size to measure short probes as well as the fallback to a seek.
+fn bench_skip_scan<M: Measurement + 'static>(c: &mut criterion::Criterion<M>) {
+    use util::IntegratedBencher;
+
+    let mut group = c.benchmark_group("skip_scan");
+    for size in [1, 5, 100, 4096] {
+        let index_id = next_id();
+        let table = TableBuilder::new()
+            .add_col(
+                "id",
+                ColumnBuilder::new()
+                    .col_type(TYPE_LONG)
+                    .primary_key(true)
+                    .build(),
+            )
+            .add_col(
+                "g",
+                ColumnBuilder::new()
+                    .col_type(TYPE_LONG)
+                    .index_key(index_id)
+                    .build(),
+            )
+            .add_col(
+                "v",
+                ColumnBuilder::new()
+                    .col_type(TYPE_LONG)
+                    .index_key(index_id)
+                    .build(),
+            )
+            .build();
+        let store = std::cell::OnceCell::new();
+        for (name, desc, tp) in [("min", false, ExprType::Min), ("max", true, ExprType::Max)] {
+            for skip in [false, true] {
+                let mut scan = index_scan(
+                    &[table["g"].as_column_info(), table["v"].as_column_info()],
+                    false,
+                );
+                scan.mut_idx_scan().set_desc(desc);
+                if skip {
+                    scan.mut_idx_scan()
+                        .mut_skip_scan()
+                        .set_prefix_column_count(1);
+                }
+                let agg = stream_aggregate(
+                    &[ExprDefBuilder::aggr_func(tp, FieldTypeTp::LongLong)
+                        .push_child(ExprDefBuilder::column_ref(1, FieldTypeTp::LongLong))
+                        .build()],
+                    &[ExprDefBuilder::column_ref(0, FieldTypeTp::LongLong).build()],
+                );
+                let plan = [scan, agg];
+                let ranges = [table.get_index_range_all(index_id)];
+                group.bench_function(format!("{name}/rows_per_group={size}/skip={skip}"), |b| {
+                    let store = store.get_or_init(|| {
+                        let groups: Vec<_> = (0..8192 / size).map(i64::from).collect();
+                        crate::util::FixtureBuilder::new(groups.len() * size as usize)
+                            .push_column_i64_0_n()
+                            .push_column_i64_ordered(&groups)
+                            .push_column_i64_0_n()
+                            .build_store(&table, &["id", "g", "v"])
+                    });
+                    util::BatchBencher::<RocksStore>::new().bench(b, &plan, &ranges, store);
+                });
+            }
+        }
+    }
+    group.finish();
+}
+
 pub fn bench<M>(c: &mut criterion::Criterion<M>)
 where
     M: Measurement + 'static,
 {
+    bench_skip_scan(c);
     let mut inputs = vec![];
 
     let mut rows_options = vec![5000];

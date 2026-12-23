@@ -4,13 +4,13 @@
 use std::{borrow::Cow, cmp::Ordering};
 
 use engine_traits::CF_DEFAULT;
-use kvproto::kvrpcpb::{IsolationLevel, WriteConflictReason};
+use kvproto::kvrpcpb::IsolationLevel;
 use txn_types::{Key, TimeStamp, Value, ValueEntry, Write, WriteRef, WriteType};
 
 use super::ScannerConfig;
 use crate::storage::{
     kv::{Cursor, SEEK_BOUND, Snapshot, Statistics, kv_processed_size},
-    mvcc::{Error, ErrorInner::WriteConflict, NewerTsCheckState, Result},
+    mvcc::{Error, NewerTsCheckState, Result},
     need_check_locks,
 };
 
@@ -74,8 +74,19 @@ impl<S: Snapshot> BackwardKvScanner<S> {
         self.met_newer_ts_data
     }
 
-    /// Get the next key-value pair, in backward order.
-    pub fn read_next(&mut self) -> Result<Option<(Key, ValueEntry)>> {
+    pub(super) fn advance_to(&mut self, boundary: &Key) -> Result<bool> {
+        self.ensure_started()?;
+        self.cfg.advance_to(
+            boundary,
+            self.lock_cursor.as_mut(),
+            &mut self.write_cursor,
+            &mut self.statistics,
+            &mut self.met_newer_ts_data,
+        )
+    }
+
+    #[inline]
+    fn ensure_started(&mut self) -> Result<()> {
         if !self.is_started {
             if let Some(upper_bound) = &self.cfg.upper_bound {
                 // TODO: `seek_to_last` is better, however it has performance issues currently.
@@ -96,6 +107,12 @@ impl<S: Snapshot> BackwardKvScanner<S> {
             }
             self.is_started = true;
         }
+        Ok(())
+    }
+
+    /// Get the next key-value pair, in backward order.
+    pub fn read_next(&mut self) -> Result<Option<(Key, ValueEntry)>> {
+        self.ensure_started()?;
 
         // Similar to forward scanner, the general idea is to simultaneously step write
         // cursor and lock cursor. Please refer to `ForwardKvScanner` for details.
@@ -269,15 +286,9 @@ impl<S: Snapshot> BackwardKvScanner<S> {
                     if self.cfg.isolation_level == IsolationLevel::RcCheckTs {
                         // TODO: the more write recent version with `LOCK` or `ROLLBACK` write type
                         //       could be skipped.
-                        return Err(WriteConflict {
-                            start_ts: self.cfg.ts,
-                            conflict_start_ts: Default::default(),
-                            conflict_commit_ts: last_checked_commit_ts,
-                            key: current_key.into(),
-                            primary: vec![],
-                            reason: WriteConflictReason::RcCheckTs,
-                        }
-                        .into());
+                        return Err(self
+                            .cfg
+                            .rc_write_conflict(current_key, last_checked_commit_ts));
                     }
                 }
             }

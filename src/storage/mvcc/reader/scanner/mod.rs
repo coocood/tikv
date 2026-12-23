@@ -4,10 +4,10 @@
 mod backward;
 mod forward;
 
-use std::ops::Bound;
+use std::{borrow::Cow, ops::Bound};
 
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE, CfName};
-use kvproto::kvrpcpb::{ExtraOp, IsolationLevel};
+use kvproto::kvrpcpb::{ExtraOp, IsolationLevel, WriteConflictReason};
 use txn_types::{
     Key, Lock, LockType, OldValue, TimeStamp, TsSet, Value, ValueEntry, Write, WriteRef, WriteType,
 };
@@ -234,6 +234,13 @@ pub enum Scanner<S: Snapshot> {
 }
 
 impl<S: Snapshot> StoreScanner for Scanner<S> {
+    fn advance_to(&mut self, boundary: &Key) -> TxnResult<bool> {
+        Ok(match self {
+            Scanner::Forward(scanner) => scanner.advance_to(boundary)?,
+            Scanner::Backward(scanner) => scanner.advance_to(boundary)?,
+        })
+    }
+
     fn next_entry(&mut self) -> TxnResult<Option<(Key, ValueEntry)>> {
         fail_point!("scanner_next");
 
@@ -315,6 +322,97 @@ impl<S: Snapshot> ScannerConfig<S> {
         } else {
             ScanMode::Forward
         }
+    }
+
+    /// Only the latest-KV scanners may skip user keys. The write cursor is
+    /// positioned at a version boundary by seeking without a timestamp.
+    fn advance_to(
+        &self,
+        boundary: &Key,
+        lock: Option<&mut Cursor<S::Iter>>,
+        write: &mut Cursor<S::Iter>,
+        statistics: &mut Statistics,
+        newer_ts: &mut NewerTsCheckState,
+    ) -> Result<bool> {
+        // Keep lock-heavy scans and RC-check-TS validation interruptible.
+        let mut budget = 64;
+        let skipped = |key: &[u8]| (key < boundary.as_encoded().as_slice()) != self.desc;
+        if *newer_ts == NewerTsCheckState::NotMetYet {
+            // A seek can miss writes newer than the snapshot.
+            *newer_ts = NewerTsCheckState::Met;
+        }
+        if let Some(cursor) = lock {
+            while cursor.valid()? && skipped(cursor.key(&mut statistics.lock)) {
+                let key = Key::from_encoded_slice(cursor.key(&mut statistics.lock));
+                let locks = txn_types::parse_lock(cursor.value(&mut statistics.lock))?;
+                if let Err(e) = txn_types::check_ts_conflict(
+                    Cow::Borrowed(&locks),
+                    &key,
+                    self.ts,
+                    &self.bypass_locks,
+                    self.isolation_level,
+                ) {
+                    statistics.lock.processed_keys += 1;
+                    // A readable Put or Delete in the skipped part cannot
+                    // change the representative. Never fetch its default CF.
+                    if self.load_commit_ts
+                        || !locks
+                            .left()
+                            .is_some_and(|l| self.access_locks.contains(l.ts))
+                    {
+                        return Err(e.into());
+                    }
+                }
+                if self.desc {
+                    cursor.prev(&mut statistics.lock);
+                } else {
+                    cursor.next(&mut statistics.lock);
+                }
+                budget -= 1;
+                if budget == 0 {
+                    return Ok(false);
+                }
+            }
+        }
+        // Both scanners normally step past the returned user key. In
+        // particular a mixed-mode backward cursor must never seek back to it.
+        if self.isolation_level == IsolationLevel::RcCheckTs {
+            while write.valid()? && skipped(write.key(&mut statistics.write)) {
+                let key = write.key(&mut statistics.write);
+                let ts = Key::decode_ts_from(key)?;
+                if ts > self.ts {
+                    return Err(self.rc_write_conflict(key, ts));
+                }
+                if self.desc {
+                    write.prev(&mut statistics.write);
+                } else {
+                    write.next(&mut statistics.write);
+                }
+                budget -= 1;
+                if budget == 0 {
+                    return Ok(false);
+                }
+            }
+        } else if write.valid()? && skipped(write.key(&mut statistics.write)) {
+            if self.desc {
+                write.near_reverse_seek(boundary, &mut statistics.write)?;
+            } else {
+                write.near_seek(boundary, &mut statistics.write)?;
+            }
+        }
+        Ok(true)
+    }
+
+    fn rc_write_conflict(&self, key: &[u8], commit_ts: TimeStamp) -> crate::storage::mvcc::Error {
+        crate::storage::mvcc::ErrorInner::WriteConflict {
+            start_ts: self.ts,
+            conflict_start_ts: Default::default(),
+            conflict_commit_ts: commit_ts,
+            key: key.into(),
+            primary: vec![],
+            reason: WriteConflictReason::RcCheckTs,
+        }
+        .into()
     }
 
     /// Create the cursor.
@@ -663,6 +761,146 @@ mod tests {
         }
 
         assert_eq!(scan_result, expected);
+    }
+
+    #[test]
+    fn test_advance_to_versions_and_bounds() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        for i in 0..100u8 {
+            let key = &[i];
+            must_prewrite_put(&mut engine, key, &[i; 128], key, 1);
+            must_commit(&mut engine, key, 1, 2);
+            must_prewrite_put(&mut engine, key, b"new", key, 10);
+            must_commit(&mut engine, key, 10, 11);
+        }
+        let snapshot = engine.snapshot(Default::default()).unwrap();
+        let key = |n| Key::from_raw(&[n]);
+        for desc in [false, true] {
+            let mut scanner = ScannerBuilder::new(snapshot.clone(), 5.into())
+                .range(Some(key(1)), Some(key(99)))
+                .desc(desc)
+                .set_load_commit_ts(true)
+                .build()
+                .unwrap();
+            let check = |scanner: &mut Scanner<_>, i| {
+                let (k, v) = scanner.next_entry().unwrap().unwrap();
+                assert_eq!(k, key(i));
+                assert_eq!(v.value, vec![i; 128]);
+                assert_eq!(v.commit_ts, Some(2.into()));
+            };
+            check(&mut scanner, if desc { 98 } else { 1 });
+            scanner.take_statistics();
+            assert!(scanner.advance_to(&key(50)).unwrap());
+            let stats = scanner.take_statistics();
+            assert_eq!(stats.write.seek + stats.write.seek_for_prev, 1);
+            assert_eq!(stats.write.processed_keys, 0);
+            assert_eq!(stats.data.total_op_count(), 0);
+            check(&mut scanner, if desc { 49 } else { 50 });
+            // Repeating a boundary must not rewind a mixed-mode cursor.
+            assert!(scanner.advance_to(&key(50)).unwrap());
+            check(&mut scanner, if desc { 48 } else { 51 });
+            assert!(scanner.advance_to(&key(if desc { 1 } else { 99 })).unwrap());
+            assert!(scanner.next().unwrap().is_none());
+            assert!(scanner.advance_to(&key(50)).unwrap());
+            assert!(scanner.next().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn test_advance_to_locks() {
+        for desc in [false, true] {
+            let mut engine = TestEngineBuilder::new().build().unwrap();
+            let k = |i: u8| [if desc { 100 - i } else { i }];
+            // Skip i < 75. Backward the boundary itself is skipped.
+            let boundary = Key::from_raw(&k(if desc { 74 } else { 75 }));
+            for i in [0, 75, 76, 77] {
+                must_prewrite_put(&mut engine, &k(i), b"old", &k(i), 1);
+                must_commit(&mut engine, &k(i), 1, 2);
+            }
+            for i in 1..74 {
+                must_prewrite_put(&mut engine, &k(i), &[i; 128], &k(i), 10);
+            }
+            must_prewrite_delete(&mut engine, &k(74), &k(74), 11);
+            must_prewrite_put(&mut engine, &k(75), b"new", &k(75), 12);
+            must_prewrite_delete(&mut engine, &k(76), &k(76), 13);
+            let snapshot = engine.snapshot(Default::default()).unwrap();
+            let builder = || ScannerBuilder::new(snapshot.clone(), 20.into()).desc(desc);
+            let mut scanner = builder()
+                .bypass_locks(TsSet::from_u64s(vec![10]))
+                .build()
+                .unwrap();
+            // A new interval can be covered by a skip before its first read.
+            assert!(!scanner.advance_to(&boundary).unwrap());
+            assert!(matches!(
+                scanner.advance_to(&boundary),
+                Err(TxnError(box TxnErrorInner::Mvcc(MvccError(
+                    box MvccErrorInner::KeyIsLocked(info),
+                )))) if info.get_key() == k(74)
+            ));
+
+            let mut scanner = builder()
+                .access_locks(TsSet::from_u64s(vec![10, 11, 12, 13]))
+                .check_has_newer_ts_data(true)
+                .build()
+                .unwrap();
+            assert_eq!(scanner.next().unwrap().unwrap().0, Key::from_raw(&k(0)));
+            assert!(!scanner.advance_to(&boundary).unwrap());
+            assert!(scanner.advance_to(&boundary).unwrap());
+            assert_eq!(scanner.met_newer_ts_data(), NewerTsCheckState::Met);
+            assert_eq!(scanner.take_statistics().data.total_op_count(), 0);
+            check_scan_result(
+                scanner,
+                &[
+                    (k(75).to_vec(), Some(b"new".to_vec())),
+                    (k(77).to_vec(), Some(b"old".to_vec())),
+                ],
+            );
+
+            let mut scanner = builder()
+                .isolation_level(IsolationLevel::Rc)
+                .build()
+                .unwrap();
+            assert!(scanner.advance_to(&boundary).unwrap());
+            assert_eq!(scanner.next().unwrap().unwrap().1, b"old");
+            assert_eq!(scanner.take_statistics().lock.total_op_count(), 0);
+
+            let mut scanner = builder()
+                .set_load_commit_ts(true)
+                .access_locks(TsSet::from_u64s(vec![10]))
+                .build()
+                .unwrap();
+            assert!(matches!(
+                scanner.advance_to(&boundary),
+                Err(TxnError(box TxnErrorInner::Mvcc(MvccError(
+                    box MvccErrorInner::KeyIsLocked(info),
+                )))) if info.get_key() == k(1)
+            ));
+        }
+    }
+
+    #[test]
+    fn test_advance_to_rc_check_ts() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        for i in 0..150u8 {
+            must_prewrite_put(&mut engine, &[i], b"value", &[i], 1);
+            must_commit(&mut engine, &[i], 1, if i == 75 { 15 } else { 2 });
+        }
+        for desc in [false, true] {
+            let mut scanner =
+                ScannerBuilder::new(engine.snapshot(Default::default()).unwrap(), 10.into())
+                    .desc(desc)
+                    .isolation_level(IsolationLevel::RcCheckTs)
+                    .build()
+                    .unwrap();
+            let boundary = Key::from_raw(&[if desc { 0 } else { 150 }]);
+            assert!(!scanner.advance_to(&boundary).unwrap());
+            assert!(matches!(
+                scanner.advance_to(&boundary),
+                Err(TxnError(box TxnErrorInner::Mvcc(MvccError(
+                    box MvccErrorInner::WriteConflict { conflict_commit_ts, reason: WriteConflictReason::RcCheckTs, .. },
+                )))) if conflict_commit_ts == 15.into()
+            ));
+        }
     }
 
     fn test_scan_with_lock_and_write_impl(desc: bool) {

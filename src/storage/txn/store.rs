@@ -91,6 +91,12 @@ pub trait Scanner: Send {
     /// Get the next [`KvPairEntry`](KvPairEntry) if it exists.
     fn next_entry(&mut self) -> Result<Option<(Key, ValueEntry)>>;
 
+    /// Advance within this scan to an encoded user key (without a timestamp).
+    /// The next key will be >= the boundary forward, or < it backward.
+    /// On Ok(false), yield as needed and retry with the same boundary. On
+    /// error discard the scanner.
+    fn advance_to(&mut self, boundary: &Key) -> Result<bool>;
+
     /// Get the next [`KvPair`](KvPair) if it exists.
     #[inline]
     fn next(&mut self) -> Result<Option<(Key, Value)>> {
@@ -730,6 +736,7 @@ impl Store for FixtureStore {
         }
 
         Ok(FixtureStoreScanner {
+            desc,
             // TODO: Remove clone when GATs is available. See rust-lang/rfcs#1598.
             data: vec.into_iter(),
         })
@@ -738,10 +745,21 @@ impl Store for FixtureStore {
 
 /// A Scanner that scans on fixtures.
 pub struct FixtureStoreScanner {
+    desc: bool,
     data: std::vec::IntoIter<(Key, Result<Vec<u8>>)>,
 }
 
 impl Scanner for FixtureStoreScanner {
+    fn advance_to(&mut self, boundary: &Key) -> Result<bool> {
+        while let Some((key, _)) = self.data.as_slice().first() {
+            if (key < boundary) == self.desc {
+                break;
+            }
+            self.next_entry()?;
+        }
+        Ok(true)
+    }
+
     #[inline]
     fn next_entry(&mut self) -> Result<Option<(Key, ValueEntry)>> {
         let value = self.data.next();

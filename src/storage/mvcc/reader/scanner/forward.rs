@@ -4,7 +4,7 @@
 use std::{borrow::Cow, cmp::Ordering};
 
 use engine_traits::CF_DEFAULT;
-use kvproto::kvrpcpb::{ExtraOp, IsolationLevel, WriteConflictReason};
+use kvproto::kvrpcpb::{ExtraOp, IsolationLevel};
 use tikv_util::Either;
 use txn_types::{
     Key, LastChange, Lock, LockType, OldValue, TimeStamp, ValueEntry, WriteRef, WriteType,
@@ -14,7 +14,7 @@ use super::ScannerConfig;
 use crate::storage::{
     Cursor, Snapshot, Statistics,
     kv::{SEEK_BOUND, kv_processed_size},
-    mvcc::{ErrorInner::WriteConflict, NewerTsCheckState, Result},
+    mvcc::{NewerTsCheckState, Result},
     txn::{Result as TxnResult, TxnEntry, TxnEntryScanner},
 };
 
@@ -168,8 +168,8 @@ impl<S: Snapshot, P: ScanPolicy<S>> ForwardScanner<S, P> {
         self.met_newer_ts_data
     }
 
-    /// Get the next key-value pair, in forward order.
-    pub fn read_next(&mut self) -> Result<Option<P::Output>> {
+    #[inline]
+    fn ensure_started(&mut self) -> Result<()> {
         if !self.is_started {
             if let Some(lower_bound) = &self.cfg.lower_bound {
                 // TODO: `seek_to_first` is better, however it has performance issues currently.
@@ -187,6 +187,12 @@ impl<S: Snapshot, P: ScanPolicy<S>> ForwardScanner<S, P> {
             }
             self.is_started = true;
         }
+        Ok(())
+    }
+
+    /// Get the next key-value pair, in forward order.
+    pub fn read_next(&mut self) -> Result<Option<P::Output>> {
+        self.ensure_started()?;
 
         // The general idea is to simultaneously step write cursor and lock cursor.
 
@@ -342,15 +348,7 @@ impl<S: Snapshot, P: ScanPolicy<S>> ForwardScanner<S, P> {
                 if self.cfg.isolation_level == IsolationLevel::RcCheckTs {
                     // TODO: the more write recent version with `LOCK` or `ROLLBACK` write type
                     //       could be skipped.
-                    return Err(WriteConflict {
-                        start_ts: self.cfg.ts,
-                        conflict_start_ts: Default::default(),
-                        conflict_commit_ts: key_commit_ts,
-                        key: current_key.into(),
-                        primary: vec![],
-                        reason: WriteConflictReason::RcCheckTs,
-                    }
-                    .into());
+                    return Err(self.cfg.rc_write_conflict(current_key, key_commit_ts));
                 }
             }
         }
@@ -881,6 +879,19 @@ impl<S: Snapshot> ScanPolicy<S> for DeltaEntryPolicy {
 ///
 /// Use `ScannerBuilder` to build `ForwardKvScanner`.
 pub type ForwardKvScanner<S> = ForwardScanner<S, LatestKvPolicy>;
+
+impl<S: Snapshot> ForwardKvScanner<S> {
+    pub(super) fn advance_to(&mut self, boundary: &Key) -> Result<bool> {
+        self.ensure_started()?;
+        self.cfg.advance_to(
+            boundary,
+            self.cursors.lock.as_mut(),
+            &mut self.cursors.write,
+            &mut self.statistics,
+            &mut self.met_newer_ts_data,
+        )
+    }
+}
 
 /// This scanner is like `ForwardKvScanner` but outputs `TxnEntry`.
 pub type EntryScanner<S> = ForwardScanner<S, LatestEntryPolicy>;

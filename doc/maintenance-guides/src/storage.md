@@ -190,6 +190,17 @@ High-risk contracts:
   scheduler.
 - MVCC readers and writers must preserve lock, write, and default-CF
   relationships.
+- The coprocessor uses `txn::Scanner::advance_to` on latest-KV scans. Its
+  boundary is an encoded user key without a timestamp, inclusive forward
+  and exclusive backward. A caller must stay within the open interval and
+  retry the same boundary after `Ok(false)` to finish validation. Discard
+  the scanner after an error.
+- In `mvcc/reader/scanner/mod.rs`, check every skipped lock with the same
+  bypass and read-through rules as a normal read. A skipped read-through
+  Put needs no default-CF lookup. Keep the first remaining lock for the
+  normal lock/write merge. SI and RC can use bounded probes and seek over
+  write records. RcCheckTs must inspect each skipped write timestamp for
+  conflicts. Neither entry scans nor delta scans use this operation.
 - A shared primary belongs to one transaction identified by its start
   timestamp. Heartbeat, status checks, and TTL rollback update only that
   member. Resolving an expired pessimistic member for a pessimistic secondary
